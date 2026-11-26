@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/organizations/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	smithy "github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/session"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
@@ -54,7 +56,7 @@ func newAssumeSetup(t *testing.T, stsErr error) *assumeSetup {
 func (a *assumeSetup) syncAccount(t *testing.T, ss sessions.SessionStore) []string {
 	t.Helper()
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
-	children, err := a.iam.parseAssumeRole(context.Background(), ss, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
+	children, _, err := a.iam.parseAssumeRole(context.Background(), ss, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
 	require.NoError(t, err)
 	var ids []string
 	for _, c := range children {
@@ -99,7 +101,7 @@ func TestAccountAssumeSyncOKThenScanUsesIt(t *testing.T) {
 // Any error of the sync, a network error too, gives a stored skip, and the scan
 // follows it without assuming.
 func TestAccountAssumeSyncErrorThenScanSkips(t *testing.T) {
-	for name, e := range map[string]error{"access denied": stsAccessDenied(), "network": netErr()} {
+	for name, e := range map[string]error{"access denied": stsAccessDenied(), "region disabled": realSTSRegionDisabled()} {
 		t.Run(name, func(t *testing.T) {
 			a := newAssumeSetup(t, e)
 			assert.Empty(t, a.syncAccount(t, a.ss))
@@ -187,7 +189,7 @@ func TestAccountAssumeSyncSameWithAndWithoutStore(t *testing.T) {
 				core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zapcore.InfoLevel)
 				ctx := ctxzap.ToContext(context.Background(), zap.New(core))
 				identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
-				children, err := a.iam.parseAssumeRole(ctx, ss, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
+				children, _, err := a.iam.parseAssumeRole(ctx, ss, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
 				require.NoError(t, err)
 				var ids, msgs []string
 				for _, c := range children {
@@ -212,7 +214,9 @@ func TestAccountAssumeSyncSameWithAndWithoutStore(t *testing.T) {
 				assert.Empty(t, logsNil)
 			} else {
 				assert.Empty(t, idsNil)
-				assert.Equal(t, []string{"warn Failed to assume role", "info Skipping account in Organizations"}, logsNil)
+				// The per-account detail is at Debug; the page-level Warn comes from
+				// logSkippedAccounts, not from parseAssumeRole.
+				assert.Empty(t, logsNil)
 			}
 		})
 	}
@@ -222,7 +226,7 @@ func TestAccountAssumeSyncSameWithAndWithoutStore(t *testing.T) {
 func TestAccountAssumeCallerAccountStoresNothing(t *testing.T) {
 	a := newAssumeSetup(t, nil)
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
-	children, err := a.iam.parseAssumeRole(context.Background(), a.ss, identity, types.Account{Id: awsSdk.String(testRoleAcct)})
+	children, _, err := a.iam.parseAssumeRole(context.Background(), a.ss, identity, types.Account{Id: awsSdk.String(testRoleAcct)})
 	require.NoError(t, err)
 	assert.Empty(t, children)
 	assert.Empty(t, storedDecision(t, a.ss, testRoleAcct))
@@ -297,9 +301,45 @@ func TestAccountAssumeSyncRaceStoredOKWinsWithoutSkipLog(t *testing.T) {
 	ctx := ctxzap.ToContext(context.Background(), zap.New(core))
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
 
-	children, err := a.iam.parseAssumeRole(ctx, store, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
+	children, _, err := a.iam.parseAssumeRole(ctx, store, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
 	require.NoError(t, err)
 	assert.NotEmpty(t, children)
 	assert.Equal(t, assumeOK, storedDecision(t, store, testPeerAcct))
 	assert.NotContains(t, buf.String(), "Skipping account in Organizations")
+}
+
+// TestAccountAssumeSyncTemporaryErrorStoresNothing pins that an assume error that is not
+// a definitive refusal fails the account page and stores no decision, so neither the
+// retried page nor the trust scan treats the account as skipped.
+func TestAccountAssumeSyncTemporaryErrorStoresNothing(t *testing.T) {
+	for name, e := range map[string]error{"network": netErr(), "expired token": stsAPIError(http.StatusForbidden, &smithy.GenericAPIError{Code: "ExpiredToken", Message: "expired"})} {
+		t.Run(name, func(t *testing.T) {
+			a := newAssumeSetup(t, e)
+			identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
+			children, _, err := a.iam.parseAssumeRole(context.Background(), a.ss, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
+			require.Error(t, err)
+			assert.Empty(t, children)
+			assert.Empty(t, storedDecision(t, a.ss, testPeerAcct))
+		})
+	}
+}
+
+// TestAccountAssumeStoredSkipCountsTowardRoleHint pins that an account skipped by an
+// earlier probe (here the trust scan) still counts toward the role-misconfiguration hint,
+// so the hint is not lost when the scan probed every account first.
+func TestAccountAssumeStoredSkipCountsTowardRoleHint(t *testing.T) {
+	a := newAssumeSetup(t, nil)
+	require.NoError(t, session.SetJSON(context.Background(), a.ss, accountAssumeKey(testPeerAcct), assumeSkip))
+	ctx, logs := logCapture(t)
+	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
+
+	resources, _, err := a.iam.buildAccountPage(ctx, a.ss, identity, []types.Account{activeAccount(testPeerAcct)})
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+	assert.Zero(t, a.stsFake.callCount(), "a stored skip is followed without probing")
+
+	warns := logs("warn")
+	require.Len(t, warns, 1)
+	assert.Contains(t, warns[0]["msg"], "accepted the configured cross-account role")
+	assert.Equal(t, []any{testPeerAcct}, warns[0]["previously_skipped_account_ids"])
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
-	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
@@ -325,18 +324,16 @@ func (p *trustScanPlan) next(current string) (string, bool) {
 }
 
 // assumeSkipsAccount reports whether an assume role error means the account is
-// skipped. Only a permanent AWS error code skips it. A network error, a throttle
-// code, an HTTP 5xx and a canceled context do not, so the page fails and is retried.
+// skipped. It uses the same rule as the account sync (isSkippableAssumeRoleError), since
+// both store one shared decision: only a definitive refusal of the member-account role
+// (AccessDenied or RegionDisabledException) skips it. Every other error, including a
+// network error, a throttle, an HTTP 5xx, an invalid or expired calling credential and a
+// canceled context, fails the page and stores nothing, so the SDK retries it.
 func assumeSkipsAccount(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	code := status.Code(wrapAWSError(err))
-	if code == codes.Unavailable || code == codes.DeadlineExceeded {
-		return false
-	}
-	var apiErr smithy.APIError
-	return errors.As(err, &apiErr)
+	return isSkippableAssumeRoleError(err)
 }
 
 // client returns the IAM client of an account, or nil when the account is skipped.
