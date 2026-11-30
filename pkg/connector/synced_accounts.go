@@ -12,7 +12,9 @@ import (
 
 // The synced-account set records the AWS accounts whose IAM data this sync
 // reads. role.Grants uses it to drop trust principals in other accounts, because
-// the principal resource would not exist in the sync.
+// the principal resource would not exist in the sync. When the set is unknown
+// (store read error, no store, or a targeted sync), the filter is off and
+// Grants emits grants for all role and user principals, as before the filter.
 //
 // The set lives in the sync session store, one key per account plus one marker
 // key. A per-account key makes a write safe when resource types sync in
@@ -42,7 +44,7 @@ func (f storeFailureLogger) log(ctx context.Context, msg string, err error) {
 }
 
 // rememberSyncedAccounts records accounts whose IAM data the sync reads. A
-// failure is logged and ignored: Grants then uses the own-account fallback.
+// failure is logged and ignored: Grants then turns the filter off.
 func rememberSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFailure storeFailureLogger, accountIDs ...string) {
 	if ss == nil {
 		return
@@ -54,13 +56,13 @@ func rememberSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFai
 		}
 	}
 	if err := ss.SetMany(ctx, values); err != nil {
-		onFailure.log(ctx, "baton-aws: recording the synced accounts failed, role grants use the role account only", err)
+		onFailure.log(ctx, "baton-aws: recording the synced accounts failed, trust principals are not filtered by account", err)
 	}
 }
 
 // loadSyncedAccounts returns which of the candidate accounts are synced. ready
 // is false when the set was never written or cannot be read; the caller then
-// uses the own-account fallback.
+// turns the D2 filter off.
 func loadSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFailure storeFailureLogger, candidates []string) (map[string]bool, bool) {
 	if ss == nil {
 		return nil, false
@@ -72,7 +74,7 @@ func loadSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFailure
 	}
 	found, _, err := ss.GetMany(ctx, keys)
 	if err != nil {
-		onFailure.log(ctx, "baton-aws: reading the synced accounts failed, role grants use the role account only", err)
+		onFailure.log(ctx, "baton-aws: reading the synced accounts failed, trust principals are not filtered by account", err)
 		return nil, false
 	}
 	if _, ok := found[syncedAccountsReadyKey]; !ok {

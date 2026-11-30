@@ -32,10 +32,18 @@ type trustGrantContext struct {
 	roleAccountID string
 	// syncedAccounts are the accounts whose IAM data the sync reads.
 	syncedAccounts map[string]bool
+	// filterOff turns the D2 filter off. It is set when the synced-account set
+	// is unknown (store read error, no store, or a targeted sync). Every role
+	// and user principal then counts as synced, as before D2. C1 drops grants to
+	// principals that are not in the sync, so no real grant is lost.
+	filterOff bool
 }
 
 func (c trustGrantContext) isSynced(accountID string) bool {
-	return accountID != "" && (accountID == c.roleAccountID || c.syncedAccounts[accountID])
+	if accountID == "" {
+		return false
+	}
+	return c.filterOff || accountID == c.roleAccountID || c.syncedAccounts[accountID]
 }
 
 // trustPrincipalAccounts returns the distinct accounts of the role and user
@@ -55,7 +63,7 @@ func trustPrincipalAccounts(tp trustPrincipals) []string {
 }
 
 // classifyTrustPrincipals maps the AWS principals of a trust policy to
-// principal refs. Only role and user ARNs in a synced account give a ref (D2).
+// principal refs. Only role and user ARNs in a synced account give a ref (D2), unless the filter is off.
 // Every other principal is counted by reason. A ref appears once.
 func classifyTrustPrincipals(tp trustPrincipals, ctx trustGrantContext) ([]principalRef, skipCounts) {
 	var (

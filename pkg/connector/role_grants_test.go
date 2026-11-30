@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
+	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,8 +182,9 @@ func TestClassifyTrustPrincipals(t *testing.T) {
 		{"duplicates collapse", []string{syncedRole, syncedRole, " " + syncedRole}, ctx, []string{"role=" + syncedRole}, skipCounts{}},
 		{"mixed", []string{roleArn, otherRole, "*", testSyncedAcct}, ctx,
 			[]string{"role=" + roleArn}, skipCounts{NotSyncedAccount: 1, Wildcard: 1, Unsupported: 1}},
-		{"fallback: no synced set, own account only", []string{roleArn, syncedRole},
-			trustGrantContext{roleAccountID: testRoleAcct}, []string{"role=" + roleArn}, skipCounts{NotSyncedAccount: 1}},
+		{"filter off: every role and user principal is kept", []string{roleArn, syncedRole, otherRole, otherUser, "*"},
+			trustGrantContext{roleAccountID: testRoleAcct, filterOff: true},
+			[]string{"iam_user=" + otherUser, "role=" + roleArn, "role=" + syncedRole, "role=" + otherRole}, skipCounts{Wildcard: 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -298,11 +301,60 @@ func TestSyncedAccountsStore(t *testing.T) {
 		assert.True(t, synced[testSyncedAcct])
 		assert.False(t, synced[testOtherAcct])
 	})
-	t.Run("store failure falls back", func(t *testing.T) {
+	t.Run("store failure means not ready", func(t *testing.T) {
 		rememberSyncedAccounts(ctx, &failingSessionStore{}, nil, testRoleAcct)
 		_, ready := loadSyncedAccounts(ctx, &failingSessionStore{}, nil, []string{testRoleAcct})
 		assert.False(t, ready)
 	})
+}
+
+func TestTrustGrantContext_UnknownSetTurnsFilterOff(t *testing.T) {
+	roleArn := "arn:aws:iam::" + testRoleAcct + ":role/peer"
+	crossRole := "arn:aws:iam::" + testSyncedAcct + ":role/team/dev"
+	otherRole := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
+	tp := trustPrincipals{aws: []string{roleArn, crossRole, otherRole, "*"}}
+	wantAll := []string{"role=" + roleArn, "role=" + crossRole, "role=" + otherRole}
+
+	readyStore := newMemorySessionStore()
+	rememberSyncedAccounts(context.Background(), readyStore, nil, testSyncedAcct)
+
+	tests := []struct {
+		name      string
+		session   sessions.SessionStore
+		wantIDs   []string
+		wantSkips skipCounts
+		wantInfo  int
+	}{
+		{"store read error", &failingSessionStore{}, wantAll, skipCounts{Wildcard: 1}, 1},
+		{"nil store", nil, wantAll, skipCounts{Wildcard: 1}, 1},
+		{"ready marker missing", newMemorySessionStore(), wantAll, skipCounts{Wildcard: 1}, 1},
+		{"set present", readyStore, []string{"role=" + roleArn, "role=" + crossRole},
+			skipCounts{NotSyncedAccount: 1, Wildcard: 1}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := newLogRecorder()
+			ctx := ctxWithLogger(zap.New(core))
+			o := iamRoleBuilder(nil, nil, false, false, nil)
+			tc := o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{Session: tt.session, SyncID: "s"}, testRoleAcct, tp)
+			assert.Equal(t, tt.wantInfo == 1, tc.filterOff)
+			refs, skips := classifyTrustPrincipals(tp, tc)
+			var ids []string
+			for _, r := range refs {
+				ids = append(ids, r.resourceType.Id+"="+r.id)
+			}
+			sort.Strings(ids)
+			assert.Equal(t, tt.wantIDs, ids)
+			assert.Equal(t, tt.wantSkips, skips)
+			infos := 0
+			for _, e := range logs.All() {
+				if e.Level == zapcore.InfoLevel && strings.Contains(e.Message, "not filtered in this sync") {
+					infos++
+				}
+			}
+			assert.Equal(t, tt.wantInfo, infos)
+		})
+	}
 }
 
 func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
@@ -313,8 +365,7 @@ func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
 	opts := resourceSdk.SyncOpAttrs{SyncID: "sync-1"}
 
 	tc := o.trustGrantContext(ctx, opts, testRoleAcct, tp)
-	assert.False(t, tc.isSynced(testSyncedAcct))
-	assert.True(t, tc.isSynced(testRoleAcct))
+	assert.True(t, tc.isSynced(testSyncedAcct))
 	require.Equal(t, 1, logs.Len())
 	assert.Contains(t, logs.All()[0].Message, "synced accounts are not known")
 
@@ -330,6 +381,7 @@ func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
 	rememberSyncedAccounts(ctx, ss, nil, testSyncedAcct)
 	tc = o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{Session: ss, SyncID: "sync-3"}, testRoleAcct, tp)
 	assert.True(t, tc.isSynced(testSyncedAcct))
+	assert.False(t, tc.isSynced(testOtherAcct))
 	assert.Equal(t, 2, logs.Len(), "no log when the set is known")
 }
 

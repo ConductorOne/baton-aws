@@ -41,16 +41,17 @@ type roleResourceType struct {
 }
 
 // trustGrantContext builds the grantsForTrust input. The synced accounts come
-// from the session store. When the set is missing (a targeted sync can run
-// Grants before any List), only the role's own account counts as synced.
+// from the session store. When the set is unknown (store read error, no store,
+// or a targeted sync that runs Grants before any List), the D2 filter is off
+// for the role: every role and user principal counts as synced, as before D2.
 func (o *roleResourceType) trustGrantContext(ctx context.Context, opts resourceSdk.SyncOpAttrs, roleAccountID string, tp trustPrincipals) trustGrantContext {
 	synced, ready := loadSyncedAccounts(ctx, opts.Session, o.skips.forSync(opts.SyncID).storeFailure, trustPrincipalAccounts(tp))
 	if !ready && o.skips.forSync(opts.SyncID).firstFallback() {
-		ctxzap.Extract(ctx).Info("baton-aws: synced accounts are not known, trust principals outside the role account are skipped in this sync",
+		ctxzap.Extract(ctx).Info("baton-aws: synced accounts are not known, unsynced-account trust principals are not filtered in this sync",
 			zap.String("role_account_id", roleAccountID),
 		)
 	}
-	return trustGrantContext{roleAccountID: roleAccountID, syncedAccounts: synced}
+	return trustGrantContext{roleAccountID: roleAccountID, syncedAccounts: synced, filterOff: !ready}
 }
 
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
