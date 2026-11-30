@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/url"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
-	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,9 +22,9 @@ import (
 )
 
 const (
-	testRoleAcct   = "111111111111"
-	testSyncedAcct = "222222222222"
-	testOtherAcct  = "999999999999"
+	testRoleAcct  = "111111111111"
+	testPeerAcct  = "222222222222"
+	testOtherAcct = "999999999999"
 )
 
 func trustDoc(t *testing.T, statements ...map[string]any) string {
@@ -155,40 +153,34 @@ func TestExtractTrustPrincipalsByKind_DocumentShapes(t *testing.T) {
 
 func TestClassifyTrustPrincipals(t *testing.T) {
 	roleArn := "arn:aws:iam::" + testRoleAcct + ":role/peer"
-	syncedRole := "arn:aws:iam::" + testSyncedAcct + ":role/team/dev"
-	syncedUser := "arn:aws:iam::" + testSyncedAcct + ":user/bob"
+	peerRole := "arn:aws:iam::" + testPeerAcct + ":role/team/dev"
+	peerUser := "arn:aws:iam::" + testPeerAcct + ":user/bob"
 	otherRole := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
 	otherUser := "arn:aws:iam::" + testOtherAcct + ":user/vendor"
-
-	ctx := trustGrantContext{roleAccountID: testRoleAcct, syncedAccounts: map[string]bool{testSyncedAcct: true}}
 
 	tests := []struct {
 		name      string
 		aws       []string
-		ctx       trustGrantContext
 		wantIDs   []string
 		wantSkips skipCounts
 	}{
-		{"role in the role account", []string{roleArn}, ctx, []string{"role=" + roleArn}, skipCounts{}},
-		{"role and user in a synced account", []string{syncedRole, syncedUser}, ctx,
-			[]string{"iam_user=" + syncedUser, "role=" + syncedRole}, skipCounts{}},
-		{"role and user in an unsynced account", []string{otherRole, otherUser}, ctx, nil, skipCounts{NotSyncedAccount: 2}},
-		{"role ARN with a path", []string{"arn:aws:iam::" + testRoleAcct + ":role/a/b/c"}, ctx,
+		{"role in the role account", []string{roleArn}, []string{"role=" + roleArn}, skipCounts{}},
+		{"role and user in another account", []string{peerRole, peerUser}, []string{"iam_user=" + peerUser, "role=" + peerRole}, skipCounts{}},
+		{"role and user in an account the sync does not read", []string{otherRole, otherUser},
+			[]string{"iam_user=" + otherUser, "role=" + otherRole}, skipCounts{}},
+		{"role ARN with a path", []string{"arn:aws:iam::" + testRoleAcct + ":role/a/b/c"},
 			[]string{"role=arn:aws:iam::" + testRoleAcct + ":role/a/b/c"}, skipCounts{}},
-		{"wildcards", []string{"*", "arn:aws:iam::*:role/x", "arn:aws:iam::" + testRoleAcct + ":role/*"}, ctx, nil, skipCounts{Wildcard: 3}},
-		{"root and bare account id are unsupported", []string{"arn:aws:iam::" + testSyncedAcct + ":root", testSyncedAcct}, ctx, nil, skipCounts{Unsupported: 2}},
-		{"assumed role and not an ARN are unsupported", []string{"arn:aws:sts::" + testRoleAcct + ":assumed-role/x/y", "bogus"}, ctx, nil, skipCounts{Unsupported: 2}},
-		{"empty strings are ignored", []string{"", "  "}, ctx, nil, skipCounts{}},
-		{"duplicates collapse", []string{syncedRole, syncedRole, " " + syncedRole}, ctx, []string{"role=" + syncedRole}, skipCounts{}},
-		{"mixed", []string{roleArn, otherRole, "*", testSyncedAcct}, ctx,
-			[]string{"role=" + roleArn}, skipCounts{NotSyncedAccount: 1, Wildcard: 1, Unsupported: 1}},
-		{"filter off: every role and user principal is kept", []string{roleArn, syncedRole, otherRole, otherUser, "*"},
-			trustGrantContext{roleAccountID: testRoleAcct, filterOff: true},
-			[]string{"iam_user=" + otherUser, "role=" + roleArn, "role=" + syncedRole, "role=" + otherRole}, skipCounts{Wildcard: 1}},
+		{"wildcards", []string{"*", "arn:aws:iam::*:role/x", "arn:aws:iam::" + testRoleAcct + ":role/*"}, nil, skipCounts{Wildcard: 3}},
+		{"root and bare account id are unsupported", []string{"arn:aws:iam::" + testPeerAcct + ":root", testPeerAcct}, nil, skipCounts{Unsupported: 2}},
+		{"assumed role and not an ARN are unsupported", []string{"arn:aws:sts::" + testRoleAcct + ":assumed-role/x/y", "bogus"}, nil, skipCounts{Unsupported: 2}},
+		{"empty strings are ignored", []string{"", "  "}, nil, skipCounts{}},
+		{"duplicates collapse", []string{peerRole, peerRole, " " + peerRole}, []string{"role=" + peerRole}, skipCounts{}},
+		{"mixed", []string{roleArn, otherRole, "*", testPeerAcct},
+			[]string{"role=" + roleArn, "role=" + otherRole}, skipCounts{Wildcard: 1, Unsupported: 1}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			refs, skips := classifyTrustPrincipals(trustPrincipals{aws: tt.aws}, tt.ctx)
+			refs, skips := classifyTrustPrincipals(trustPrincipals{aws: tt.aws})
 			var ids []string
 			for _, r := range refs {
 				ids = append(ids, r.resourceType.Id+"="+r.id)
@@ -203,10 +195,8 @@ func TestClassifyTrustPrincipals(t *testing.T) {
 func TestGrantsForTrust_Golden(t *testing.T) {
 	role := testRole(t)
 	peer := "arn:aws:iam::" + testRoleAcct + ":role/peer"
-	syncedUser := "arn:aws:iam::" + testSyncedAcct + ":user/bob"
+	peerUser := "arn:aws:iam::" + testPeerAcct + ":user/bob"
 	other := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
-	ctx := trustGrantContext{roleAccountID: testRoleAcct, syncedAccounts: map[string]bool{testSyncedAcct: true}}
-
 	tests := []struct {
 		name       string
 		doc        string
@@ -214,12 +204,12 @@ func TestGrantsForTrust_Golden(t *testing.T) {
 		wantSkips  skipCounts
 		wantExpand []string
 	}{
-		{"exact action", trustDoc(t, allowStmt("sts:AssumeRole", awsPrincipal(peer, syncedUser, other))),
-			[]string{"iam_user=" + syncedUser, "role=" + peer}, skipCounts{NotSyncedAccount: 1}, []string{peer}},
+		{"exact action", trustDoc(t, allowStmt("sts:AssumeRole", awsPrincipal(peer, peerUser, other))),
+			[]string{"iam_user=" + peerUser, "role=" + peer, "role=" + other}, skipCounts{}, []string{peer, other}},
 		{"D7 wildcard action", trustDoc(t, allowStmt("sts:*", awsPrincipal(peer))),
 			[]string{"role=" + peer}, skipCounts{}, []string{peer}},
-		{"D7 global wildcard", trustDoc(t, allowStmt([]string{"*"}, awsPrincipal(syncedUser))),
-			[]string{"iam_user=" + syncedUser}, skipCounts{}, nil},
+		{"D7 global wildcard", trustDoc(t, allowStmt([]string{"*"}, awsPrincipal(peerUser))),
+			[]string{"iam_user=" + peerUser}, skipCounts{}, nil},
 		{"D7 mixed case", trustDoc(t, allowStmt("STS:assumerole", awsPrincipal(peer))),
 			[]string{"role=" + peer}, skipCounts{}, []string{peer}},
 		{"tag session only", trustDoc(t, allowStmt("sts:TagSession", awsPrincipal(peer))), nil, skipCounts{}, nil},
@@ -227,14 +217,14 @@ func TestGrantsForTrust_Golden(t *testing.T) {
 			allowStmt("sts:AssumeRole", awsPrincipal(peer)), allowStmt("sts:TagSession", awsPrincipal(peer)),
 			allowStmt("sts:AssumeRole", awsPrincipal(peer))),
 			[]string{"role=" + peer}, skipCounts{}, []string{peer}},
-		{"all skipped", trustDoc(t, allowStmt("sts:AssumeRole", awsPrincipal(other, "*", testOtherAcct))),
-			nil, skipCounts{NotSyncedAccount: 1, Wildcard: 1, Unsupported: 1}, nil},
+		{"all skipped", trustDoc(t, allowStmt("sts:AssumeRole", awsPrincipal("*", testOtherAcct))),
+			nil, skipCounts{Wildcard: 1, Unsupported: 1}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tp, err := extractTrustPrincipalsByKind(tt.doc)
 			require.NoError(t, err)
-			grants, skips := grantsForTrust(role, tp, ctx)
+			grants, skips := grantsForTrust(role, tp)
 			assert.Equal(t, tt.wantIDs, principalIDs(grants))
 			assert.Equal(t, tt.wantSkips, skips)
 
@@ -282,109 +272,6 @@ func TestNHIClassification_BeforeAfter(t *testing.T) {
 	}
 }
 
-func TestSyncedAccountsStore(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("missing marker means not ready", func(t *testing.T) {
-		_, ready := loadSyncedAccounts(ctx, newMemorySessionStore(), nil, []string{testSyncedAcct})
-		assert.False(t, ready)
-	})
-	t.Run("nil store means not ready", func(t *testing.T) {
-		_, ready := loadSyncedAccounts(ctx, nil, nil, []string{testSyncedAcct})
-		assert.False(t, ready)
-	})
-	t.Run("write then read", func(t *testing.T) {
-		ss := newMemorySessionStore()
-		rememberSyncedAccounts(ctx, ss, nil, testRoleAcct, testSyncedAcct, "")
-		synced, ready := loadSyncedAccounts(ctx, ss, nil, []string{testSyncedAcct, testOtherAcct})
-		require.True(t, ready)
-		assert.True(t, synced[testSyncedAcct])
-		assert.False(t, synced[testOtherAcct])
-	})
-	t.Run("store failure means not ready", func(t *testing.T) {
-		rememberSyncedAccounts(ctx, &failingSessionStore{}, nil, testRoleAcct)
-		_, ready := loadSyncedAccounts(ctx, &failingSessionStore{}, nil, []string{testRoleAcct})
-		assert.False(t, ready)
-	})
-}
-
-func TestTrustGrantContext_UnknownSetTurnsFilterOff(t *testing.T) {
-	roleArn := "arn:aws:iam::" + testRoleAcct + ":role/peer"
-	crossRole := "arn:aws:iam::" + testSyncedAcct + ":role/team/dev"
-	otherRole := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
-	tp := trustPrincipals{aws: []string{roleArn, crossRole, otherRole, "*"}}
-	wantAll := []string{"role=" + roleArn, "role=" + crossRole, "role=" + otherRole}
-
-	readyStore := newMemorySessionStore()
-	rememberSyncedAccounts(context.Background(), readyStore, nil, testSyncedAcct)
-
-	tests := []struct {
-		name      string
-		session   sessions.SessionStore
-		wantIDs   []string
-		wantSkips skipCounts
-		wantInfo  int
-	}{
-		{"store read error", &failingSessionStore{}, wantAll, skipCounts{Wildcard: 1}, 1},
-		{"nil store", nil, wantAll, skipCounts{Wildcard: 1}, 1},
-		{"ready marker missing", newMemorySessionStore(), wantAll, skipCounts{Wildcard: 1}, 1},
-		{"set present", readyStore, []string{"role=" + roleArn, "role=" + crossRole},
-			skipCounts{NotSyncedAccount: 1, Wildcard: 1}, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			core, logs := newLogRecorder()
-			ctx := ctxWithLogger(zap.New(core))
-			o := iamRoleBuilder(nil, nil, false, false, nil)
-			tc := o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{Session: tt.session, SyncID: "s"}, testRoleAcct, tp)
-			assert.Equal(t, tt.wantInfo == 1, tc.filterOff)
-			refs, skips := classifyTrustPrincipals(tp, tc)
-			var ids []string
-			for _, r := range refs {
-				ids = append(ids, r.resourceType.Id+"="+r.id)
-			}
-			sort.Strings(ids)
-			assert.Equal(t, tt.wantIDs, ids)
-			assert.Equal(t, tt.wantSkips, skips)
-			infos := 0
-			for _, e := range logs.All() {
-				if e.Level == zapcore.InfoLevel && strings.Contains(e.Message, "not filtered in this sync") {
-					infos++
-				}
-			}
-			assert.Equal(t, tt.wantInfo, infos)
-		})
-	}
-}
-
-func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
-	core, logs := newLogRecorder()
-	ctx := ctxWithLogger(zap.New(core))
-	o := iamRoleBuilder(nil, nil, false, false, nil)
-	tp := trustPrincipals{aws: []string{"arn:aws:iam::" + testSyncedAcct + ":role/x"}}
-	opts := resourceSdk.SyncOpAttrs{SyncID: "sync-1"}
-
-	tc := o.trustGrantContext(ctx, opts, testRoleAcct, tp)
-	assert.True(t, tc.isSynced(testSyncedAcct))
-	require.Equal(t, 1, logs.Len())
-	assert.Contains(t, logs.All()[0].Message, "synced accounts are not known")
-
-	// A second role in the same sync does not log again.
-	o.trustGrantContext(ctx, opts, testRoleAcct, tp)
-	assert.Equal(t, 1, logs.Len(), "one fallback log for each sync")
-
-	// A new sync logs again.
-	o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{SyncID: "sync-2"}, testRoleAcct, tp)
-	assert.Equal(t, 2, logs.Len())
-
-	ss := newMemorySessionStore()
-	rememberSyncedAccounts(ctx, ss, nil, testSyncedAcct)
-	tc = o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{Session: ss, SyncID: "sync-3"}, testRoleAcct, tp)
-	assert.True(t, tc.isSynced(testSyncedAcct))
-	assert.False(t, tc.isSynced(testOtherAcct))
-	assert.Equal(t, 2, logs.Len(), "no log when the set is known")
-}
-
 func TestSyncSkips_IndependentTotalsPerSync(t *testing.T) {
 	core, logs := newLogRecorder()
 	ctx := ctxWithLogger(zap.New(core))
@@ -413,23 +300,22 @@ func TestSkipTracker(t *testing.T) {
 	tr.record(ctx, skipCounts{})
 	assert.Equal(t, 0, logs.Len(), "no skips, no log")
 
-	tr.record(ctx, skipCounts{NotSyncedAccount: 2, Wildcard: 1})
+	tr.record(ctx, skipCounts{Unsupported: 2, Wildcard: 1})
 	require.Equal(t, 1, logs.Len(), "first skip logs")
 	assert.Equal(t, "baton-aws: skipped trust principals", logs.All()[0].Message)
 
 	tr.record(ctx, skipCounts{Unsupported: 1})
 	require.Equal(t, 2, logs.Len(), "rate limited at Info, logged at Debug")
 	assert.Equal(t, zapcore.DebugLevel, logs.All()[1].Level)
-	assert.EqualValues(t, 1, logs.All()[1].ContextMap()[skipUnsupported], "Debug line has the latest totals")
+	assert.EqualValues(t, 3, logs.All()[1].ContextMap()[skipUnsupported], "Debug line has the latest totals")
 
 	now = now.Add(skipLogInterval + time.Second)
-	tr.record(ctx, skipCounts{NotSyncedAccount: 1})
+	tr.record(ctx, skipCounts{Unsupported: 1})
 	require.Equal(t, 3, logs.Len())
 	assert.Equal(t, zapcore.InfoLevel, logs.All()[2].Level)
 	f := logs.All()[2].ContextMap()
-	assert.EqualValues(t, 3, f[skipNotSyncedAccount])
 	assert.EqualValues(t, 1, f[skipWildcard])
-	assert.EqualValues(t, 1, f[skipUnsupported])
+	assert.EqualValues(t, 4, f[skipUnsupported])
 }
 
 func TestRoleAssignmentGrantableTo(t *testing.T) {
@@ -516,11 +402,10 @@ func (c *logRecorder) Write(e zapcore.Entry, f []zapcore.Field) error {
 func (c *logRecorder) Sync() error { return nil }
 
 func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
-	ctx := trustGrantContext{roleAccountID: testRoleAcct, syncedAccounts: map[string]bool{testSyncedAcct: true}}
 	role := testRole(t)
-	good := "arn:aws:iam::" + testSyncedAcct + ":role/good"
-	bad := "arn:aws:iam::" + testSyncedAcct + ":role/bad"
-	good2 := "arn:aws:iam::" + testSyncedAcct + ":user/good2"
+	good := "arn:aws:iam::" + testPeerAcct + ":role/good"
+	bad := "arn:aws:iam::" + testPeerAcct + ":role/bad"
+	good2 := "arn:aws:iam::" + testPeerAcct + ":user/good2"
 	tp := trustPrincipals{aws: []string{good, bad, good2}}
 
 	newID := func(rt *v2.ResourceType, id any) (*v2.ResourceId, error) {
@@ -529,37 +414,21 @@ func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
 		}
 		return resourceSdk.NewResourceID(rt, id)
 	}
-	grants, skips := grantsForTrustWith(role, tp, ctx, newID)
+	grants, skips := grantsForTrustWith(role, tp, newID)
 	assert.Equal(t, []string{"iam_user=" + good2, "role=" + good}, principalIDs(grants))
 	assert.Equal(t, skipCounts{Unsupported: 1}, skips)
 }
 
-func TestSessionStoreFailuresWarnOncePerSync(t *testing.T) {
-	core, logs := newLogRecorder()
-	ctx := ctxWithLogger(zap.New(core))
-	s := &syncSkips{}
-	failing := &failingSessionStore{}
-	count := func(l zapcore.Level) int {
-		n := 0
-		for _, e := range logs.All() {
-			if e.Level == l {
-				n++
-			}
-		}
-		return n
-	}
-	warns := func() int { return count(zapcore.WarnLevel) }
+func TestGrantsForTrust_RolePrincipalInAnotherAccountGivesGrant(t *testing.T) {
+	role := testRole(t)
+	elsewhere := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
+	tp := trustPrincipals{aws: []string{elsewhere}}
 
-	for i := 0; i < 20; i++ {
-		rememberSyncedAccounts(ctx, failing, s.forSync("sync-1").storeFailure, testRoleAcct)
-		_, ready := loadSyncedAccounts(ctx, failing, s.forSync("sync-1").storeFailure, []string{testRoleAcct})
-		assert.False(t, ready)
-	}
-	assert.Equal(t, 1, warns(), "one Warn for each sync")
-	assert.Equal(t, 39, count(zapcore.DebugLevel))
-	all := logs.All()
-	assert.EqualValues(t, 40, all[len(all)-1].ContextMap()["total_occurrences"])
-
-	rememberSyncedAccounts(ctx, failing, s.forSync("sync-2").storeFailure, testRoleAcct)
-	assert.Equal(t, 2, warns(), "a new sync warns again")
+	grants, skips := grantsForTrust(role, tp)
+	assert.Equal(t, []string{"role=" + elsewhere}, principalIDs(grants))
+	assert.Equal(t, skipCounts{}, skips)
+	require.Len(t, grants, 1)
+	ge := &v2.GrantExpandable{}
+	require.Len(t, grants[0].GetAnnotations(), 1)
+	require.True(t, grants[0].GetAnnotations()[0].MessageIs(ge), "role principals keep GrantExpandable")
 }

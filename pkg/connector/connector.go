@@ -563,8 +563,8 @@ func (c *AWS) shouldSyncCrossAccountIAM() bool {
 	return c.orgsEnabled
 }
 
-func (c *AWS) iamUserSyncer(skips *syncSkips) connectorbuilder.ResourceSyncerV2 {
-	iamUsers := iamUserBuilder(c.iamClient, c.awsClientFactory, c, c.syncIAMPolicyGrants, skips)
+func (c *AWS) iamUserSyncer() connectorbuilder.ResourceSyncerV2 {
+	iamUsers := iamUserBuilder(c.iamClient, c.awsClientFactory, c, c.syncIAMPolicyGrants)
 	if c.iamProvisioningActive() {
 		return &provisionableIAMUserType{iamUserResourceType: iamUsers}
 	}
@@ -581,13 +581,9 @@ func (c *AWS) ssoUserSyncer() connectorbuilder.ResourceSyncerV2 {
 
 func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSyncerV2 {
 	l := ctxzap.Extract(ctx)
-	// The role and IAM user syncers share one tracker, so a session-store
-	// failure logs one Warn per sync across both.
-	skips := &syncSkips{}
-	iamRoles := iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags, skips)
 	rs := []connectorbuilder.ResourceSyncerV2{
-		c.iamUserSyncer(skips),
-		iamRoles,
+		c.iamUserSyncer(),
+		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags, &syncSkips{}),
 		iamGroupBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants),
 		iamPolicyBuilder(c.iamClient, c.awsClientFactory, c.syncOnlyAttachedPolicies),
 		// ssoAdminClient/identityInstance are nil when SSO is disabled; the inline
@@ -651,7 +647,7 @@ func (d *defaultCapabilitiesBuilder) Validate(_ context.Context) (annotations.An
 func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connectorbuilder.ResourceSyncerV2 {
 	// Declares both user types as provisionable; at runtime ResourceSyncers registers only the active provisioning target.
 	return []connectorbuilder.ResourceSyncerV2{
-		&provisionableIAMUserType{iamUserResourceType: iamUserBuilder(nil, nil, nil, true, nil)},
+		&provisionableIAMUserType{iamUserResourceType: iamUserBuilder(nil, nil, nil, true)},
 		iamRoleBuilder(nil, nil, true, true, nil),
 		iamGroupBuilder(nil, nil, true),
 		iamPolicyBuilder(nil, nil, false),

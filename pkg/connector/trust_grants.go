@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
 	"github.com/conductorone/baton-sdk/pkg/types/grant"
@@ -26,46 +25,10 @@ type principalRef struct {
 	id           string
 }
 
-// trustGrantContext is the input of grantsForTrust besides the role itself.
-type trustGrantContext struct {
-	// roleAccountID is the account of the role. It is always treated as synced.
-	roleAccountID string
-	// syncedAccounts are the accounts whose IAM data the sync reads.
-	syncedAccounts map[string]bool
-	// filterOff turns the D2 filter off. It is set when the synced-account set
-	// is unknown (store read error, no store, or a targeted sync). Every role
-	// and user principal then counts as synced, as before D2. C1 drops grants to
-	// principals that are not in the sync, so no real grant is lost.
-	filterOff bool
-}
-
-func (c trustGrantContext) isSynced(accountID string) bool {
-	if accountID == "" {
-		return false
-	}
-	return c.filterOff || accountID == c.roleAccountID || c.syncedAccounts[accountID]
-}
-
-// trustPrincipalAccounts returns the distinct accounts of the role and user
-// ARNs in the AWS principals, so a caller can look up only those accounts.
-func trustPrincipalAccounts(tp trustPrincipals) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, p := range tp.aws {
-		if _, id, ok := detectPrincipalResource(p); ok {
-			if acct, ok := arnAccountID(id); ok && !seen[acct] {
-				seen[acct] = true
-				out = append(out, acct)
-			}
-		}
-	}
-	return out
-}
-
 // classifyTrustPrincipals maps the AWS principals of a trust policy to
-// principal refs. Only role and user ARNs in a synced account give a ref (D2), unless the filter is off.
+// principal refs. Role and user ARNs in any account give a ref.
 // Every other principal is counted by reason. A ref appears once.
-func classifyTrustPrincipals(tp trustPrincipals, ctx trustGrantContext) ([]principalRef, skipCounts) {
+func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
 	var (
 		refs  []principalRef
 		skips skipCounts
@@ -85,11 +48,6 @@ func classifyTrustPrincipals(tp trustPrincipals, ctx trustGrantContext) ([]princ
 			skips.Unsupported++
 			continue
 		}
-		parsed, err := arn.Parse(id)
-		if err != nil || !ctx.isSynced(parsed.AccountID) {
-			skips.NotSyncedAccount++
-			continue
-		}
 		key := resourceType.Id + "|" + id
 		if seen[key] {
 			continue
@@ -104,15 +62,15 @@ func classifyTrustPrincipals(tp trustPrincipals, ctx trustGrantContext) ([]princ
 // trust policy. It is a pure function, so tests need no AWS client. Role
 // principals get GrantExpandable. A principal that has no valid resource ID is
 // skipped and counted as unsupported, so it cannot drop the other grants.
-func grantsForTrust(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext) ([]*v2.Grant, skipCounts) {
-	return grantsForTrustWith(role, tp, ctx, resourceSdk.NewResourceID)
+func grantsForTrust(role *v2.Resource, tp trustPrincipals) ([]*v2.Grant, skipCounts) {
+	return grantsForTrustWith(role, tp, resourceSdk.NewResourceID)
 }
 
 // newPrincipalID builds the resource ID of a principal. It is a seam for tests.
 type newPrincipalID func(*v2.ResourceType, any) (*v2.ResourceId, error)
 
-func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
-	refs, skips := classifyTrustPrincipals(tp, ctx)
+func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
+	refs, skips := classifyTrustPrincipals(tp)
 	grants := make([]*v2.Grant, 0, len(refs))
 	for _, ref := range refs {
 		principal, err := newID(ref.resourceType, ref.id)

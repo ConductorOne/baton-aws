@@ -32,9 +32,6 @@ type iamUserResourceType struct {
 	// otherwise, which falls the lookup back to the account alias.
 	orgClient   orgsAPI
 	orgAccounts orgAccountNameCache
-	// skips is shared with the role builder, so session-store failures log
-	// once per sync across both.
-	skips *syncSkips
 
 	syncIAMPolicyGrants bool
 }
@@ -96,20 +93,6 @@ func (o *iamUserResourceType) List(ctx context.Context, parentId *v2.ResourceId,
 	accountNames := make(map[string]string)
 
 	rv := make([]*v2.Resource, 0, len(resp.Users))
-	// Write the accounts whose users this sync reads to the session store.
-	// role.Grants reads them (loadSyncedAccounts) to drop trust principals in
-	// accounts that are not synced, because those principals are not in the sync.
-	// This covers a caller account that has users but no roles.
-	userAccountIDs := make([]string, 0, 1)
-	if parentId != nil {
-		userAccountIDs = append(userAccountIDs, parentId.Resource)
-	}
-	for _, user := range resp.Users {
-		if acct, ok := arnAccountID(awsSdk.ToString(user.Arn)); ok {
-			userAccountIDs = append(userAccountIDs, acct)
-		}
-	}
-	rememberSyncedAccounts(ctx, opts.Session, o.skips.forSync(opts.SyncID).storeFailure, userAccountIDs...)
 	for _, user := range resp.Users {
 		annos := &v2.V1Identifier{
 			Id: awsSdk.ToString(user.Arn),
@@ -478,18 +461,13 @@ func (o *iamUserResourceType) Grants(ctx context.Context, resource *v2.Resource,
 	return grants, nil, nil
 }
 
-func iamUserBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, aws *AWS, syncIAMPolicyGrants bool, skips *syncSkips) *iamUserResourceType {
-	// A nil tracker gets its own; the connector passes one shared with the role builder.
-	if skips == nil {
-		skips = &syncSkips{}
-	}
+func iamUserBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, aws *AWS, syncIAMPolicyGrants bool) *iamUserResourceType {
 	o := &iamUserResourceType{
 		resourceType:        resourceTypeIAMUser,
 		iamClient:           iamClient,
 		awsClientFactory:    awsClientFactory,
 		aws:                 aws,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
-		skips:               skips,
 	}
 	// Assigning a nil *organizations.Client would leave a non-nil interface
 	// holding a nil pointer, which panics on first call.

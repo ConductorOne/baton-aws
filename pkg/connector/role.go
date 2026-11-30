@@ -40,20 +40,6 @@ type roleResourceType struct {
 	skips *syncSkips
 }
 
-// trustGrantContext builds the grantsForTrust input. The synced accounts come
-// from the session store. When the set is unknown (store read error, no store,
-// or a targeted sync that runs Grants before any List), the D2 filter is off
-// for the role: every role and user principal counts as synced, as before D2.
-func (o *roleResourceType) trustGrantContext(ctx context.Context, opts resourceSdk.SyncOpAttrs, roleAccountID string, tp trustPrincipals) trustGrantContext {
-	synced, ready := loadSyncedAccounts(ctx, opts.Session, o.skips.forSync(opts.SyncID).storeFailure, trustPrincipalAccounts(tp))
-	if !ready && o.skips.forSync(opts.SyncID).firstFallback() {
-		ctxzap.Extract(ctx).Info("baton-aws: synced accounts are not known, unsynced-account trust principals are not filtered in this sync",
-			zap.String("role_account_id", roleAccountID),
-		)
-	}
-	return trustGrantContext{roleAccountID: roleAccountID, syncedAccounts: synced, filterOff: !ready}
-}
-
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
 	return o.resourceType
 }
@@ -90,21 +76,6 @@ func (o *roleResourceType) List(ctx context.Context, parentId *v2.ResourceId, op
 	}
 
 	rv := make([]*v2.Resource, 0, len(resp.Roles))
-	// Write the accounts whose roles this sync reads to the session store.
-	// role.Grants reads them (loadSyncedAccounts) to drop trust principals in
-	// accounts that are not synced, because those principals are not in the sync.
-	// The account of a role ARN covers the caller's own account, which has no
-	// parent resource.
-	accountIDs := make([]string, 0, 1)
-	if parentId != nil {
-		accountIDs = append(accountIDs, parentId.Resource)
-	}
-	for _, role := range resp.Roles {
-		if acct, ok := arnAccountID(awsSdk.ToString(role.Arn)); ok {
-			accountIDs = append(accountIDs, acct)
-		}
-	}
-	rememberSyncedAccounts(ctx, opts.Session, o.skips.forSync(opts.SyncID).storeFailure, accountIDs...)
 	for _, role := range resp.Roles {
 		annos := &v2.V1Identifier{
 			Id: awsSdk.ToString(role.Arn),
@@ -235,13 +206,11 @@ func (o *roleResourceType) Grants(
 					zap.Error(err),
 				)
 			} else {
-				trustCtx := o.trustGrantContext(ctx, opts, parsedARN.AccountID, tp)
-				trustGrants, skips := grantsForTrust(resource, tp, trustCtx)
+				trustGrants, skips := grantsForTrust(resource, tp)
 				grants = append(grants, trustGrants...)
 				if skips.total() > 0 {
 					l.Debug("baton-aws: skipped trust principals for role",
 						zap.String("role_arn", resource.Id.Resource),
-						zap.Int(skipNotSyncedAccount, skips.NotSyncedAccount),
 						zap.Int(skipWildcard, skips.Wildcard),
 						zap.Int(skipUnsupported, skips.Unsupported),
 					)
