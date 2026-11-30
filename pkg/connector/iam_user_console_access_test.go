@@ -98,6 +98,7 @@ func TestIAMUserList_ConsoleAccessStates(t *testing.T) {
 				nil,
 				&AWS{syncIAMUserConsoleAccess: true},
 				false,
+				nil,
 			).List(context.Background(), nil, resourceSdk.SyncOpAttrs{})
 			require.NoError(t, err)
 			require.Len(t, resources, 1)

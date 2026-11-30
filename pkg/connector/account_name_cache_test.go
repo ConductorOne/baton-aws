@@ -166,7 +166,7 @@ func TestAccountNameCache_FailSoftOnSessionStoreErrors(t *testing.T) {
 func TestIAMUserList_SurvivesBrokenSessionStore(t *testing.T) {
 	ctx := context.Background()
 
-	resources, _, err := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{}, false).List(
+	resources, _, err := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{}, false, nil).List(
 		ctx,
 		nil,
 		resourceSdk.SyncOpAttrs{Session: &failingSessionStore{}},
@@ -237,7 +237,7 @@ func TestIAMUserList_UsesCachedAccountName(t *testing.T) {
 	rememberOrgAccountNames(ctx, ss, map[string]string{"123456789012": "prod"})
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = orgAccountLister(t, &listCalls)
 
 	resources, _, err := builder.List(ctx, nil, resourceSdk.SyncOpAttrs{Session: ss})
@@ -260,7 +260,7 @@ func TestIAMUserList_ResolvesAccountNameWithoutWarmCache(t *testing.T) {
 	ss := newMemorySessionStore()
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = orgAccountLister(t, &listCalls,
 		awsOrgsTypes.Account{Id: awsSdk.String("123456789012"), Name: awsSdk.String("prod")},
 		awsOrgsTypes.Account{Id: awsSdk.String("222222222222"), Name: awsSdk.String("dev")},
@@ -294,7 +294,7 @@ func TestIAMUserList_FailSoftWhenAccountNameUnavailable(t *testing.T) {
 	ss := newMemorySessionStore()
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = &fakeOrgs{
 		listAccountsFn: func(_ *awsOrgs.ListAccountsInput) (*awsOrgs.ListAccountsOutput, error) {
 			listCalls++
@@ -328,7 +328,7 @@ func TestIAMUserList_RetriesAccountNamesAfterTransientFailure(t *testing.T) {
 	ss := newMemorySessionStore()
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = &fakeOrgs{
 		listAccountsFn: func(_ *awsOrgs.ListAccountsInput) (*awsOrgs.ListAccountsOutput, error) {
 			listCalls++
@@ -370,7 +370,7 @@ func TestIamUserToResource_FailedSweepDoesNotStrandTheSync(t *testing.T) {
 	}
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = &fakeOrgs{
 		listAccountsFn: func(_ *awsOrgs.ListAccountsInput) (*awsOrgs.ListAccountsOutput, error) {
 			listCalls++
@@ -407,7 +407,7 @@ func TestIamUserToResource_MatchesSyncedDisplayName(t *testing.T) {
 	}
 
 	listCalls := 0
-	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false)
+	builder := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{orgsEnabled: true}, false, nil)
 	builder.orgClient = orgAccountLister(t, &listCalls,
 		awsOrgsTypes.Account{Id: awsSdk.String("123456789012"), Name: awsSdk.String("prod")},
 	)
@@ -430,7 +430,7 @@ func TestIAMUserList_KeepsPlainDisplayNameForSingleAccount(t *testing.T) {
 	ss := newMemorySessionStore()
 	rememberOrgAccountNames(ctx, ss, map[string]string{"123456789012": "prod"})
 
-	resources, _, err := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{}, false).List(
+	resources, _, err := iamUserBuilder(iamClientWithKeys(nil), nil, &AWS{}, false, nil).List(
 		ctx,
 		nil,
 		resourceSdk.SyncOpAttrs{Session: ss},

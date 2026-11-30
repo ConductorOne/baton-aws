@@ -96,7 +96,9 @@ func (o *iamUserResourceType) List(ctx context.Context, parentId *v2.ResourceId,
 	accountNames := make(map[string]string)
 
 	rv := make([]*v2.Resource, 0, len(resp.Users))
-	// Users are synced, so their account counts as synced for role trust grants.
+	// Write the accounts whose users this sync reads to the session store.
+	// role.Grants reads them (loadSyncedAccounts) to drop trust principals in
+	// accounts that are not synced, because those principals are not in the sync.
 	// This covers a caller account that has users but no roles.
 	userAccountIDs := make([]string, 0, 1)
 	if parentId != nil {
@@ -476,14 +478,18 @@ func (o *iamUserResourceType) Grants(ctx context.Context, resource *v2.Resource,
 	return grants, nil, nil
 }
 
-func iamUserBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, aws *AWS, syncIAMPolicyGrants bool) *iamUserResourceType {
+func iamUserBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, aws *AWS, syncIAMPolicyGrants bool, skips *syncSkips) *iamUserResourceType {
+	// A nil tracker gets its own; the connector passes one shared with the role builder.
+	if skips == nil {
+		skips = &syncSkips{}
+	}
 	o := &iamUserResourceType{
 		resourceType:        resourceTypeIAMUser,
 		iamClient:           iamClient,
 		awsClientFactory:    awsClientFactory,
 		aws:                 aws,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
-		skips:               &syncSkips{},
+		skips:               skips,
 	}
 	// Assigning a nil *organizations.Client would leave a non-nil interface
 	// holding a nil pointer, which panics on first call.

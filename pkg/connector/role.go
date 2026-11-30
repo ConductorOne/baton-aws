@@ -89,8 +89,11 @@ func (o *roleResourceType) List(ctx context.Context, parentId *v2.ResourceId, op
 	}
 
 	rv := make([]*v2.Resource, 0, len(resp.Roles))
-	// Record the accounts whose roles this sync reads. The account of a role ARN
-	// covers the caller's own account, which has no parent resource.
+	// Write the accounts whose roles this sync reads to the session store.
+	// role.Grants reads them (loadSyncedAccounts) to drop trust principals in
+	// accounts that are not synced, because those principals are not in the sync.
+	// The account of a role ARN covers the caller's own account, which has no
+	// parent resource.
 	accountIDs := make([]string, 0, 1)
 	if parentId != nil {
 		accountIDs = append(accountIDs, parentId.Resource)
@@ -277,14 +280,18 @@ func (o *roleResourceType) Grants(
 	return grants, nil, nil
 }
 
-func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool) *roleResourceType {
+func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool, skips *syncSkips) *roleResourceType {
+	// A nil tracker gets its own; the connector passes one shared with the IAM user builder.
+	if skips == nil {
+		skips = &syncSkips{}
+	}
 	return &roleResourceType{
 		resourceType:        resourceTypeRole,
 		iamClient:           iamClient,
 		awsClientFactory:    awsClientFactory,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
 		syncResourceTags:    syncResourceTags,
-		skips:               &syncSkips{},
+		skips:               skips,
 	}
 }
 

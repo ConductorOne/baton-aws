@@ -250,7 +250,7 @@ func TestIAMUserList_OmitsLastLoginWhenAccessKeyActivityUnavailable(t *testing.T
 		&smithy.GenericAPIError{Code: errCodeAccessDenied, Message: "denied"},
 	)
 
-	resources, _, err := iamUserBuilder(client, nil, &AWS{}, false).List(
+	resources, _, err := iamUserBuilder(client, nil, &AWS{}, false, nil).List(
 		context.Background(),
 		nil,
 		resourceSdk.SyncOpAttrs{},
@@ -272,7 +272,7 @@ func TestIAMUserList_EmitsCompleteAccessKeyActivity(t *testing.T) {
 	latestKeyUse := tp("2026-08-26T00:15:00Z")
 	client := iamClientWithKeys(nil, latestKeyUse)
 
-	resources, _, err := iamUserBuilder(client, nil, &AWS{}, false).List(
+	resources, _, err := iamUserBuilder(client, nil, &AWS{}, false, nil).List(
 		context.Background(),
 		nil,
 		resourceSdk.SyncOpAttrs{},
@@ -295,7 +295,7 @@ func TestIAMUserList_PropagatesRetryableActivityFailureWithoutResources(t *testi
 		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
 		Err:      errors.New("service error"),
 	}
-	resources, _, err := iamUserBuilder(iamClientWithKeys(serviceErr), nil, &AWS{}, false).List(
+	resources, _, err := iamUserBuilder(iamClientWithKeys(serviceErr), nil, &AWS{}, false, nil).List(
 		context.Background(),
 		nil,
 		resourceSdk.SyncOpAttrs{},

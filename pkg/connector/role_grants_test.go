@@ -308,7 +308,7 @@ func TestSyncedAccountsStore(t *testing.T) {
 func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
 	core, logs := newLogRecorder()
 	ctx := ctxWithLogger(zap.New(core))
-	o := iamRoleBuilder(nil, nil, false, false)
+	o := iamRoleBuilder(nil, nil, false, false, nil)
 	tp := trustPrincipals{aws: []string{"arn:aws:iam::" + testSyncedAcct + ":role/x"}}
 	opts := resourceSdk.SyncOpAttrs{SyncID: "sync-1"}
 
