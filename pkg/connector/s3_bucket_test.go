@@ -204,7 +204,7 @@ func TestS3BucketListPolicyOutcomes(t *testing.T) {
 	require.Equal(t, testCallingAccountID, p[s3BucketAccountIDProfileField])
 	require.Equal(t, "us-west-2", p[s3BucketRegionProfileField])
 	require.Equal(t, s3BucketPolicyStatusPresent, p[s3BucketPolicyStatusProfileField])
-	require.Equal(t, doc, p[s3BucketPolicyDocumentProfileField])
+	require.Equal(t, canonicalPolicyJSON(doc), p[s3BucketPolicyDocumentProfileField])
 	require.Equal(t, time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC), wp.GetCreatedAt().AsTime())
 
 	for name, want := range map[string]string{
@@ -704,4 +704,20 @@ func TestS3ProviderRejectsCallerARNWithoutPartition(t *testing.T) {
 	_, _, err := newAWSS3ClientProvider(connector, nil).callingIdentity(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no partition")
+}
+
+// The same policy returned with keys in a different order must produce the same
+// policy_document, or an unchanged policy would read as changed every sync.
+func TestCanonicalPolicyJSON(t *testing.T) {
+	a := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Condition":{"StringEquals":{"b":"2","a":"1"}},"Resource":"arn:aws:s3:::x/*"}]}`
+	b := `{"Statement":[{"Resource":"arn:aws:s3:::x/*","Condition":{"StringEquals":{"a":"1","b":"2"}},"Effect":"Allow"}],"Version":"2012-10-17"}`
+	require.Equal(t, canonicalPolicyJSON(a), canonicalPolicyJSON(b))
+	require.Equal(t, `{"Statement":[{"Condition":{"StringEquals":{"a":"1","b":"2"}},"Effect":"Allow","Resource":"arn:aws:s3:::x/*"}],"Version":"2012-10-17"}`, canonicalPolicyJSON(a))
+
+	// Statement order is meaningful and kept; numbers keep their exact text;
+	// characters such as < > & are not escaped.
+	require.Equal(t, `{"N":12345678901234567890,"S":["b","a"],"T":"<a&b>"}`, canonicalPolicyJSON(`{"S":["b","a"],"T":"<a&b>","N":12345678901234567890}`))
+
+	// Not JSON: kept as S3 returned it.
+	require.Equal(t, "not json", canonicalPolicyJSON("not json"))
 }

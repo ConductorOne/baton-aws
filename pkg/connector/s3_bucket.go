@@ -1,9 +1,12 @@
 package connector
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -298,7 +301,7 @@ func (o *s3BucketResourceType) readBucketPolicy(ctx context.Context, scope bucke
 		if doc == "" {
 			return bucketPolicyResult{status: s3BucketPolicyStatusNone, region: region}, nil
 		}
-		return bucketPolicyResult{status: s3BucketPolicyStatusPresent, document: doc, region: region}, nil
+		return bucketPolicyResult{status: s3BucketPolicyStatusPresent, document: canonicalPolicyJSON(doc), region: region}, nil
 	case hasAWSErrorCode(err, s3NoSuchBucketPolicyCodes):
 		return bucketPolicyResult{status: s3BucketPolicyStatusNone, region: region}, nil
 	case hasAWSErrorCode(err, s3NoSuchBucketCodes):
@@ -357,6 +360,28 @@ func (o *s3BucketResourceType) bucketResource(
 // s3Region is the region S3 listing calls are sent to; see s3DefaultRegion.
 func (c *AWS) s3Region() string {
 	return s3DefaultRegion(c.globalRegion, c.baseConfig.Region, c.partition)
+}
+
+// canonicalPolicyJSON returns the policy with object keys sorted and no
+// insignificant whitespace. S3 does not return a stored policy's keys in a
+// stable order, so the raw text can differ between syncs for an unchanged
+// policy, which C1 would read as a change every sync. Numbers keep their exact
+// text and characters are not HTML-escaped. A document that is not valid JSON
+// is returned unchanged rather than dropped.
+func canonicalPolicyJSON(doc string) string {
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil || dec.More() {
+		return doc
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return doc
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 // s3DefaultRegion is the region ListBuckets is sent to and the fallback for a

@@ -205,7 +205,7 @@ Each bucket resource carries these attributes:
 | `aws_account_id` | The AWS account that owns the bucket |
 | `aws_region` | The bucket's Region |
 | `bucket_policy_status` | `present`, `none` (the bucket has no bucket policy), or `unavailable` (S3 refused to return the policy: access denied, or the connector's role is not in the bucket owner's account) |
-| `policy_document` | The bucket policy JSON, only when `bucket_policy_status` is `present` |
+| `policy_document` | The bucket policy JSON with its keys in a stable, sorted order (S3 does not return them in a fixed order), only when `bucket_policy_status` is `present` |
 
 Buckets don't carry entitlements or grants yet: this setting syncs the buckets and their policies for visibility, not which principals can write to them.
 
