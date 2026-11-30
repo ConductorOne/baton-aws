@@ -115,6 +115,9 @@ type AWS struct {
 	syncIAMPolicyGrants      bool
 	syncResourceTags         bool
 
+	// trustGrantScope says which opt-in trust principal types this sync emits.
+	trustGrantScope trustGrantScope
+
 	accountProvisioningTarget string
 }
 
@@ -346,6 +349,13 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
 
+	// The trust principal types are opt-in. The role grants to a type only when the
+	// sync emits that type; see trustGrantScope.
+	trustScope := trustGrantScope{
+		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
+		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
+	}
+
 	err := field.Validate(cfg.Config, awsc)
 	if err != nil {
 		return nil, nil, err
@@ -419,6 +429,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
 
+		trustGrantScope:            trustScope,
 		willSyncOrganization:       willSyncOrganization,
 		willSyncOrganizationalUnit: willSyncOrganizationalUnit,
 	}
@@ -583,7 +594,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	l := ctxzap.Extract(ctx)
 	rs := []connectorbuilder.ResourceSyncerV2{
 		c.iamUserSyncer(),
-		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags),
+		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags).withTrustGrantScope(c.trustGrantScope),
 		iamGroupBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants),
 		iamPolicyBuilder(c.iamClient, c.awsClientFactory, c.syncOnlyAttachedPolicies),
 		// ssoAdminClient/identityInstance are nil when SSO is disabled; the inline
@@ -625,6 +636,18 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		l.Debug("syncSecrets. creating secretBuilder")
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
+
+	// Both types come from one scan of the role trust policies. They are opt-in,
+	// so they register only when the sync emits them.
+	if c.trustGrantScope.servicePrincipals || c.trustGrantScope.identityProviders {
+		scan := newTrustScanCache((&trustScanSource{aws: c}).scan)
+		if c.trustGrantScope.servicePrincipals {
+			rs = append(rs, servicePrincipalBuilder(scan))
+		}
+		if c.trustGrantScope.identityProviders {
+			rs = append(rs, identityProviderBuilder(scan))
+		}
+	}
 	return rs
 }
 
@@ -661,6 +684,8 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true),
 		secretBuilder(nil, nil),
+		servicePrincipalBuilder(nil),
+		identityProviderBuilder(nil),
 	}
 }
 

@@ -38,6 +38,10 @@ type roleResourceType struct {
 
 	// skips adds up skipped trust principals for each sync, for the log.
 	skips *syncSkips
+
+	// grantScope says which opt-in principal types (service_principal,
+	// identity_provider) this sync emits. The trust grants cover only those.
+	grantScope trustGrantScope
 }
 
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -206,7 +210,7 @@ func (o *roleResourceType) Grants(
 					zap.Error(err),
 				)
 			} else {
-				trustGrants, skips := grantsForTrust(resource, tp)
+				trustGrants, skips := grantsForTrust(resource, tp, o.grantScope)
 				grants = append(grants, trustGrants...)
 				if skips.total() > 0 {
 					l.Debug("baton-aws: skipped trust principals for role",
@@ -259,6 +263,12 @@ func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, s
 		syncResourceTags:    syncResourceTags,
 		skips:               &syncSkips{},
 	}
+}
+
+// withTrustGrantScope sets which opt-in principal types the role grants cover.
+func (o *roleResourceType) withTrustGrantScope(scope trustGrantScope) *roleResourceType {
+	o.grantScope = scope
+	return o
 }
 
 func roleTagsToMap(r iamTypes.Role) map[string]interface{} {
