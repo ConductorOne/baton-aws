@@ -29,8 +29,10 @@ const (
 	// (and the work repeated if a page is retried) bounded.
 	s3BucketsPageSize = 100
 
-	// Profile keys. policy_document matches iam_policy and inline_policy so the
-	// document reads the same way on every policy-bearing resource.
+	// Profile keys. policy_document is the same key iam_policy and inline_policy
+	// use, so every policy-bearing resource exposes its document under one name.
+	// The S3 text is normalized (see canonicalPolicyJSON); the IAM types keep
+	// AWS's text.
 	s3BucketNameProfileField           = "aws_bucket_name"
 	s3BucketARNProfileField            = "aws_bucket_arn"
 	s3BucketAccountIDProfileField      = "aws_account_id"
@@ -195,6 +197,7 @@ func (o *s3BucketResourceType) bucketResources(
 	g.SetLimit(s3PolicyReadConcurrency)
 
 	results := make([]*v2.Resource, len(buckets))
+	statuses := make([]string, len(buckets))
 	for i, bucket := range buckets {
 		if readCtx.Err() != nil {
 			break
@@ -213,6 +216,7 @@ func (o *s3BucketResourceType) bucketResources(
 				return err
 			}
 			results[i] = res
+			statuses[i] = policy.status
 			return nil
 		})
 	}
@@ -225,12 +229,12 @@ func (o *s3BucketResourceType) bucketResources(
 
 	rv := make([]*v2.Resource, 0, len(results))
 	unavailable := 0
-	for _, res := range results {
+	for i, res := range results {
 		if res == nil {
 			continue
 		}
 		rv = append(rv, res)
-		if res.GetProfile().GetFields()[s3BucketPolicyStatusProfileField].GetStringValue() == s3BucketPolicyStatusUnavailable {
+		if statuses[i] == s3BucketPolicyStatusUnavailable {
 			unavailable++
 		}
 	}
@@ -369,10 +373,13 @@ func (c *AWS) s3Region() string {
 // text and characters are not HTML-escaped. A document that is not valid JSON
 // is returned unchanged rather than dropped.
 func canonicalPolicyJSON(doc string) string {
+	if !json.Valid([]byte(doc)) {
+		return doc
+	}
 	dec := json.NewDecoder(strings.NewReader(doc))
 	dec.UseNumber()
 	var v any
-	if err := dec.Decode(&v); err != nil || dec.More() {
+	if err := dec.Decode(&v); err != nil {
 		return doc
 	}
 	var buf bytes.Buffer

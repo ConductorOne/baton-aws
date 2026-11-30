@@ -718,6 +718,10 @@ func TestCanonicalPolicyJSON(t *testing.T) {
 	// characters such as < > & are not escaped.
 	require.Equal(t, `{"N":12345678901234567890,"S":["b","a"],"T":"<a&b>"}`, canonicalPolicyJSON(`{"S":["b","a"],"T":"<a&b>","N":12345678901234567890}`))
 
-	// Not JSON: kept as S3 returned it.
+	// Not JSON, or JSON followed by extra closing brackets: kept as S3 returned
+	// it, never truncated to the first valid value.
 	require.Equal(t, "not json", canonicalPolicyJSON("not json"))
+	require.Equal(t, `{"a":1}}`, canonicalPolicyJSON(`{"a":1}}`))
+	require.Equal(t, `{"a":1}]`, canonicalPolicyJSON(`{"a":1}]`))
+	require.Equal(t, `{"a":1} {"b":2}`, canonicalPolicyJSON(`{"a":1} {"b":2}`))
 }
