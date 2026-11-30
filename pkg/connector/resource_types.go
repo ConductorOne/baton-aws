@@ -141,6 +141,21 @@ var (
 			capabilityPermissions("iam:ListRoles"),
 		),
 	}
+	// resourceTypeAccountPrincipal is the root of an AWS account (arn:...:root, or a
+	// bare account ID) that a role trust policy lets assume the role. It comes from
+	// the trust policy scan, only for accounts that a trust policy names. It is a
+	// system account. The grants live on the role, so the type has no entitlements
+	// or grants of its own.
+	resourceTypeAccountPrincipal = &v2.ResourceType{
+		Id:          "account_principal",
+		DisplayName: "Account Principal",
+		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_USER},
+		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
+			capabilityPermissions("iam:ListRoles"),
+		),
+	}
 	resourceTypeAccountIam = &v2.ResourceType{
 		Id:          "account_iam",
 		DisplayName: "Account IAM",

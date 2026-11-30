@@ -219,7 +219,7 @@ func TestClassifyTrustPrincipals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			refs, skips := classifyTrustPrincipals(trustPrincipals{assumeRoleAWS: tt.aws})
+			refs, skips := classifyTrustPrincipals(trustPrincipals{assumeRoleAWS: tt.aws}, "aws", false)
 			var ids []string
 			for _, r := range refs {
 				ids = append(ids, r.resourceType.Id+"="+r.id)
@@ -362,7 +362,10 @@ func TestRoleAssignmentGrantableTo(t *testing.T) {
 	for _, rt := range roleAssignmentGrantableTo {
 		ids = append(ids, rt.Id)
 	}
-	assert.Equal(t, []string{resourceTypeIAMUser.Id, resourceTypeRole.Id, resourceTypeIAMGroup.Id, resourceTypeSSOUser.Id, resourceTypeServicePrincipal.Id, resourceTypeIdentityProvider.Id}, ids)
+	assert.Equal(t, []string{
+		resourceTypeIAMUser.Id, resourceTypeRole.Id, resourceTypeIAMGroup.Id, resourceTypeSSOUser.Id,
+		resourceTypeServicePrincipal.Id, resourceTypeIdentityProvider.Id, resourceTypeAccountPrincipal.Id,
+	}, ids)
 }
 
 func ctxWithLogger(l *zap.Logger) context.Context {

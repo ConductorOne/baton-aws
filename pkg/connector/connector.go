@@ -354,6 +354,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	trustScope := trustGrantScope{
 		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
 		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
+		accountPrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeAccountPrincipal.Id),
 	}
 
 	err := field.Validate(cfg.Config, awsc)
@@ -637,15 +638,18 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
 
-	// Both types come from one scan of the role trust policies. They are opt-in,
-	// so they register only when the sync emits them.
-	if c.trustGrantScope.servicePrincipals || c.trustGrantScope.identityProviders {
+	// The three types come from one scan of the role trust policies. They are
+	// opt-in, so they register only when the sync emits them.
+	if c.trustGrantScope.servicePrincipals || c.trustGrantScope.identityProviders || c.trustGrantScope.accountPrincipals {
 		scan := newTrustScanSource(c)
 		if c.trustGrantScope.servicePrincipals {
 			rs = append(rs, servicePrincipalBuilder(scan))
 		}
 		if c.trustGrantScope.identityProviders {
 			rs = append(rs, identityProviderBuilder(scan))
+		}
+		if c.trustGrantScope.accountPrincipals {
+			rs = append(rs, accountPrincipalBuilder(scan))
 		}
 	}
 	return rs
@@ -686,6 +690,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		secretBuilder(nil, nil),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
+		accountPrincipalBuilder(nil),
 	}
 }
 

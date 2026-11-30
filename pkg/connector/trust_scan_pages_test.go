@@ -101,7 +101,7 @@ func (h *scanHarness) drive(t *testing.T, syncID string) []scanPage {
 	var pages []scanPage
 	token := ""
 	for i := 0; i < 50; i++ {
-		res, next, err := h.src.page(context.Background(), syncID, token)
+		res, next, err := h.src.page(context.Background(), nil, syncID, token)
 		require.NoError(t, err)
 		pages = append(pages, scanPage{res, next})
 		if next == "" {
@@ -174,10 +174,10 @@ func TestTrustScanCrossAccountSkipsUnassumableAccount(t *testing.T) {
 func TestTrustScanCrossAccountListRolesFailureFailsThePage(t *testing.T) {
 	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
 		map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: {err: errors.New("AccessDenied")}})
-	_, next, err := h.src.page(context.Background(), "s1", "")
+	_, next, err := h.src.page(context.Background(), nil, "s1", "")
 	require.NoError(t, err)
 	require.NotEmpty(t, next)
-	_, _, err = h.src.page(context.Background(), "s1", next)
+	_, _, err = h.src.page(context.Background(), nil, "1", next)
 	require.Error(t, err, "a ListRoles error fails the page, as it fails the role List")
 }
 
@@ -258,7 +258,7 @@ func TestTrustScanPagesAcrossAccountsAndListRolesPages(t *testing.T) {
 
 	// A resumed sync builds the plan again and continues from the token.
 	h.src.plan = nil
-	res, _, err := h.src.page(context.Background(), "s2", pages[1].token)
+	res, _, err := h.src.page(context.Background(), nil, "2", pages[1].token)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"service:s3.amazonaws.com"}, serviceIDs([]scanPage{{result: res}}))
 }
@@ -275,4 +275,17 @@ func TestTrustScanSameServiceInTwoAccounts(t *testing.T) {
 		assert.Equal(t, "service:lambda.amazonaws.com", p.result.services[0].id)
 	}
 	assert.Len(t, serviceIDs(pages), 1)
+}
+
+// newTestPage builds a ListRoles page with one role in the account and the
+// partition for each trust document.
+func newTestPage(partition, acct string, docs ...string) iam.ListRolesOutput {
+	out := iam.ListRolesOutput{}
+	for i, d := range docs {
+		out.Roles = append(out.Roles, iamTypes.Role{
+			Arn:                      awsSdk.String("arn:" + partition + ":iam::" + acct + ":role/r" + string(rune('a'+i))),
+			AssumeRolePolicyDocument: awsSdk.String(d),
+		})
+	}
+	return out
 }
