@@ -55,14 +55,9 @@ func (o *accountIAMResourceType) List(ctx context.Context, _ *v2.ResourceId, opt
 		return nil, nil, fmt.Errorf("baton-aws: listAccounts failed: %w", err)
 	}
 
-	stsClient, err := o.aws.getSTSClient(ctx)
+	identity, err := o.aws.callerIdentity(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
-	}
-
-	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil {
-		return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
+		return nil, nil, err
 	}
 
 	rv := make([]*v2.Resource, 0)

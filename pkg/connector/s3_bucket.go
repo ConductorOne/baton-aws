@@ -11,13 +11,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3Types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -168,54 +168,35 @@ func (o *s3BucketResourceType) bucketResources(
 	memberAccountID, accountID string,
 	buckets []s3Types.Bucket,
 ) ([]*v2.Resource, error) {
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// errgroup cancels the remaining reads on the first failure and returns that
+	// failure, not the cancellations it caused.
+	g, readCtx := errgroup.WithContext(ctx)
+	g.SetLimit(s3PolicyReadConcurrency)
 
 	results := make([]*v2.Resource, len(buckets))
-	sem := make(chan struct{}, s3PolicyReadConcurrency)
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-	fail := func(err error) {
-		errOnce.Do(func() {
-			firstErr = err
-			cancel()
-		})
-	}
-
 	for i, bucket := range buckets {
 		if readCtx.Err() != nil {
 			break
 		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(i int, bucket s3Types.Bucket) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
+		g.Go(func() error {
 			name := awsSdk.ToString(bucket.Name)
 			policy, err := o.readBucketPolicy(readCtx, memberAccountID, accountID, name, awsSdk.ToString(bucket.BucketRegion))
 			if err != nil {
-				fail(err)
-				return
+				return err
 			}
 			if policy.gone {
-				return
+				return nil
 			}
 			res, err := o.bucketResource(parentId, accountID, name, bucket.CreationDate, policy)
 			if err != nil {
-				fail(err)
-				return
+				return err
 			}
 			results[i] = res
-		}(i, bucket)
+			return nil
+		})
 	}
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -257,10 +238,12 @@ type bucketPolicyResult struct {
 
 // readBucketPolicy fetches a bucket's policy from the bucket's own region.
 //
-// Only conditions that are about this bucket degrade instead of failing:
+// These degrade instead of failing:
 //   - NoSuchBucketPolicy: the bucket has no policy.
 //   - AccessDenied: an explicit deny in the bucket policy, an SCP or a VPC
 //     endpoint policy can block s3:GetBucketPolicy even for an administrator.
+//     A role missing s3:GetBucketPolicy altogether also lands here, for every
+//     bucket; bucketResources logs once when a whole page is unavailable.
 //   - MethodNotAllowed: S3's answer when the caller is not in the owner account.
 //   - NoSuchBucket: deleted since it was listed; it is left out of the page.
 //
@@ -416,9 +399,8 @@ type awsS3ClientProvider struct {
 	aws     *AWS
 	factory *AWSClientFactory
 
-	mu            sync.Mutex
-	callingByRgn  map[string]*s3.Client
-	callingAcctID string
+	mu           sync.Mutex
+	callingByRgn map[string]*s3.Client
 }
 
 func newAWSS3ClientProvider(aws *AWS, factory *AWSClientFactory) *awsS3ClientProvider {
@@ -454,22 +436,9 @@ func (p *awsS3ClientProvider) client(ctx context.Context, accountID string, regi
 }
 
 func (p *awsS3ClientProvider) callingAccountID(ctx context.Context) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.callingAcctID != "" {
-		return p.callingAcctID, nil
-	}
-	stsClient, err := p.aws.getSTSClient(ctx)
+	identity, err := p.aws.callerIdentity(ctx)
 	if err != nil {
-		return "", fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
+		return "", err
 	}
-	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil {
-		return "", wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
-	}
-	p.callingAcctID = awsSdk.ToString(identity.Account)
-	if p.callingAcctID == "" {
-		return "", fmt.Errorf("baton-aws: sts.GetCallerIdentity returned no account id")
-	}
-	return p.callingAcctID, nil
+	return awsSdk.ToString(identity.Account), nil
 }

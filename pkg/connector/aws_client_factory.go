@@ -45,10 +45,12 @@ type AWSClientFactory struct {
 	iamClientMap map[string]*iam.Client
 	orgClientMap map[string]*awsOrgs.Client
 
-	// S3 is regional, so its clients are keyed by account and region. The
-	// account's config is cached separately so a new region reuses the
-	// already-assumed credentials instead of assuming the role again.
-	s3ConfigMap map[string]awsSdk.Config
+	// configMap holds each child account's assumed-role config, shared by every
+	// client built for that account, so IAM and S3 (in any region) assume the
+	// role once. Its credentials refresh themselves (see getConfig).
+	configMap map[string]awsSdk.Config
+
+	// S3 is regional, so its clients are keyed by account and region.
 	s3ClientMap map[s3ClientKey]*s3.Client
 }
 
@@ -64,7 +66,7 @@ func NewAWSClientFactory(config Config, aws *AWS, baseClient *http.Client) *AWSC
 		baseClient:   baseClient,
 		iamClientMap: make(map[string]*iam.Client),
 		orgClientMap: make(map[string]*awsOrgs.Client),
-		s3ConfigMap:  make(map[string]awsSdk.Config),
+		configMap:    make(map[string]awsSdk.Config),
 		s3ClientMap:  make(map[s3ClientKey]*s3.Client),
 		aws:          aws,
 		stsClientFn: func(ctx context.Context) (stscreds.AssumeRoleAPIClient, error) {
@@ -134,6 +136,21 @@ func (f *AWSClientFactory) getConfig(ctx context.Context, accountId string) (aws
 	return baseConfig, nil
 }
 
+// accountConfig returns the cached assumed-role config for a child account,
+// building it on first use. A failure is not cached, so a later call retries.
+// The caller must hold f.mutex.
+func (f *AWSClientFactory) accountConfig(ctx context.Context, accountId string) (awsSdk.Config, error) {
+	if config, ok := f.configMap[accountId]; ok {
+		return config, nil
+	}
+	config, err := f.getConfig(ctx, accountId)
+	if err != nil {
+		return awsSdk.Config{}, err
+	}
+	f.configMap[accountId] = config
+	return config, nil
+}
+
 func (f *AWSClientFactory) GetIAMClient(ctx context.Context, accountId string) (*iam.Client, error) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
@@ -142,7 +159,7 @@ func (f *AWSClientFactory) GetIAMClient(ctx context.Context, accountId string) (
 		return v, nil
 	}
 
-	config, err := f.getConfig(ctx, accountId)
+	config, err := f.accountConfig(ctx, accountId)
 	if err != nil {
 		return nil, err
 	}
@@ -158,27 +175,14 @@ func (f *AWSClientFactory) GetS3Client(ctx context.Context, accountId string, re
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 
-	// Lazily initialized so a factory built without NewAWSClientFactory still works.
-	if f.s3ClientMap == nil {
-		f.s3ClientMap = make(map[s3ClientKey]*s3.Client)
-	}
-	if f.s3ConfigMap == nil {
-		f.s3ConfigMap = make(map[string]awsSdk.Config)
-	}
-
 	key := s3ClientKey{accountID: accountId, region: region}
 	if v, ok := f.s3ClientMap[key]; ok {
 		return v, nil
 	}
 
-	config, ok := f.s3ConfigMap[accountId]
-	if !ok {
-		var err error
-		config, err = f.getConfig(ctx, accountId)
-		if err != nil {
-			return nil, err
-		}
-		f.s3ConfigMap[accountId] = config
+	config, err := f.accountConfig(ctx, accountId)
+	if err != nil {
+		return nil, err
 	}
 
 	regional := config.Copy()

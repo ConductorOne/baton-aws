@@ -108,14 +108,10 @@ func s3APIError(code string) error {
 // s3ResponseError wraps an API error the way the SDK does, so the HTTP status
 // and headers are reachable (needed for the redirect region header).
 func s3ResponseError(code string, statusCode int, header http.Header) error {
-	return &smithy.OperationError{
-		ServiceID:     "S3",
-		OperationName: "GetBucketPolicy",
-		Err: &smithyhttp.ResponseError{
-			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: statusCode, Header: header}},
-			Err:      s3APIError(code),
-		},
-	}
+	return wrapAsOperationError("S3", "GetBucketPolicy", &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: statusCode, Header: header}},
+		Err:      s3APIError(code),
+	})
 }
 
 func policyOK(doc string) func(string) (*s3.GetBucketPolicyOutput, error) {
@@ -284,15 +280,7 @@ func TestS3BucketListPaginationFollowsContinuationToken(t *testing.T) {
 }
 
 func TestS3BucketListFailures(t *testing.T) {
-	stsDenied := &smithy.OperationError{
-		ServiceID:     "S3",
-		OperationName: "GetBucketPolicy",
-		Err: &smithy.OperationError{
-			ServiceID:     sts.ServiceID,
-			OperationName: "AssumeRole",
-			Err:           s3APIError(errCodeAccessDenied),
-		},
-	}
+	stsDenied := wrapAsOperationError("S3", "GetBucketPolicy", stsAccessDenied())
 
 	for _, tc := range []struct {
 		name     string
@@ -446,6 +434,20 @@ func TestGetS3ClientCachesPerAccountAndRegion(t *testing.T) {
 	require.Equal(t, 2, fakeSTS.callCount(), "each account assumes its own role")
 }
 
+// IAM and S3 clients for the same member account share one assumed-role config,
+// so enabling bucket sync does not assume every member role a second time.
+func TestIAMAndS3ClientsShareOneAssume(t *testing.T) {
+	ctx := context.Background()
+	fakeSTS := &fakeSTSClient{expiresIn: time.Hour}
+	f := newTestFactory(t, fakeSTS)
+
+	_, err := f.GetIAMClient(ctx, testMemberAccountID)
+	require.NoError(t, err)
+	_, err = f.GetS3Client(ctx, testMemberAccountID, "eu-west-1")
+	require.NoError(t, err)
+	require.Equal(t, 1, fakeSTS.callCount())
+}
+
 func TestGetS3ClientPropagatesAssumeFailure(t *testing.T) {
 	fakeSTS := &fakeSTSClient{expiresIn: time.Hour, errAfter: 1, err: s3APIError(errCodeAccessDenied)}
 	f := newTestFactory(t, fakeSTS)
@@ -453,7 +455,7 @@ func TestGetS3ClientPropagatesAssumeFailure(t *testing.T) {
 	_, err := f.GetS3Client(context.Background(), testMemberAccountID, "us-east-1")
 	require.Error(t, err)
 	require.Empty(t, f.s3ClientMap, "a failed assume must not be cached")
-	require.Empty(t, f.s3ConfigMap)
+	require.Empty(t, f.configMap)
 }
 
 // When ListBuckets omits a bucket's region, the read goes to the default region
@@ -629,4 +631,13 @@ func TestS3MemberAccountAlwaysAnnounced(t *testing.T) {
 	}
 	require.True(t, ids[resourceTypeS3Bucket.Id])
 	require.True(t, ids[resourceTypeIAMUser.Id])
+}
+
+// The S3 provider resolves the connector's account through the shared, cached
+// caller identity instead of its own STS lookup.
+func TestS3ProviderUsesCachedCallerIdentity(t *testing.T) {
+	connector := &AWS{_callerIdentity: &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}}
+	id, err := newAWSS3ClientProvider(connector, nil).callingAccountID(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, testCallingAccountID, id)
 }
