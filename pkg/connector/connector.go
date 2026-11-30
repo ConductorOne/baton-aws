@@ -111,8 +111,10 @@ type AWS struct {
 	// See accountResourceType.List.
 	willSyncOrganization       bool
 	willSyncOrganizationalUnit bool
-	// willSyncAccountIAM reports whether account_iam resources are emitted in this
-	// run, so other types may name them as parent without dangling.
+	// willSyncAccountIAM reports whether this run's resource-type filter includes
+	// account_iam. account_iam is only emitted when, in addition, cross-account
+	// IAM sync is active (shouldSyncCrossAccountIAM), so callers check both
+	// before naming it as a parent.
 	willSyncAccountIAM bool
 
 	syncSecrets              bool
@@ -667,7 +669,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 
 	if c.syncS3Buckets {
 		l.Debug("syncS3Buckets. creating s3BucketBuilder")
-		buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.partition, c.s3Region())
+		buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
 		// The calling account's buckets hang off its account_iam resource whenever
 		// that resource is emitted, so a review can be scoped to one account by
 		// hierarchy for every account, not only for member accounts. Without it
@@ -712,7 +714,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true, true),
 		secretBuilder(nil, nil),
-		s3BucketBuilder(nil, "", ""),
+		s3BucketBuilder(nil, ""),
 	}
 }
 

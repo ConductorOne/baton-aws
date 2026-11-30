@@ -90,6 +90,7 @@ func (c *fakeS3Client) GetBucketPolicy(_ context.Context, in *s3.GetBucketPolicy
 type fakeS3Provider struct {
 	s3        *fakeS3
 	callingID string
+	partition string // "" means "aws"
 	idErr     error
 }
 
@@ -97,8 +98,15 @@ func (p *fakeS3Provider) client(_ context.Context, accountID string, region stri
 	return &fakeS3Client{parent: p.s3, accountID: accountID, region: region}, nil
 }
 
-func (p *fakeS3Provider) callingAccountID(_ context.Context) (string, error) {
-	return p.callingID, p.idErr
+func (p *fakeS3Provider) callingIdentity(_ context.Context) (string, string, error) {
+	if p.idErr != nil {
+		return "", "", p.idErr
+	}
+	partition := p.partition
+	if partition == "" {
+		partition = "aws"
+	}
+	return p.callingID, partition, nil
 }
 
 func s3APIError(code string) error {
@@ -173,7 +181,7 @@ func TestS3BucketListPolicyOutcomes(t *testing.T) {
 			},
 		},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	resources, next, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -234,8 +242,8 @@ func TestS3BucketListMemberAccount(t *testing.T) {
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("member-bucket", "ap-south-1")}}},
 		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"member-bucket": policyOK(`{}`)},
 	}
-	provider := &fakeS3Provider{s3: fake, idErr: errors.New("calling account must not be resolved for a member account")}
-	b := s3BucketBuilder(provider, "aws", "us-east-1")
+	provider := &fakeS3Provider{s3: fake, callingID: testCallingAccountID}
+	b := s3BucketBuilder(provider, "us-east-1")
 
 	parent := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	resources, _, err := listS3Buckets(t, b, parent, "")
@@ -264,7 +272,7 @@ func TestS3BucketListPaginationFollowsContinuationToken(t *testing.T) {
 			"b": policyOK(`{}`),
 		},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	first, next, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -315,7 +323,7 @@ func TestS3BucketListFailures(t *testing.T) {
 				listErr:   tc.listErr,
 				policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"x": tc.policy},
 			}
-			b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+			b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 			resources, _, err := listS3Buckets(t, b, nil, "")
 			require.Error(t, err)
@@ -336,7 +344,7 @@ func TestS3BucketListRespectsCancellation(t *testing.T) {
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("x", "us-east-1")}}},
 		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"x": policyOK(`{}`)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -465,7 +473,7 @@ func TestS3BucketRegionFallsBackToReadRegion(t *testing.T) {
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{{Name: awsSdk.String("no-region")}}}},
 		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"no-region": policyOK(`{}`)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -489,7 +497,7 @@ func TestS3BucketConcurrentReadsKeepOrderAndFailWhole(t *testing.T) {
 		}
 	}
 	fake := &fakeS3{listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: buckets}}, policies: policies}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -543,7 +551,7 @@ func TestS3BucketCallingAccountParent(t *testing.T) {
 		}
 	}
 
-	b := s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
 	b.parentCallingAccount = true
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -552,7 +560,7 @@ func TestS3BucketCallingAccountParent(t *testing.T) {
 	require.Equal(t, testCallingAccountID, resources[0].GetParentResourceId().GetResource())
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
-	b = s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "aws", "us-east-1")
+	b = s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
 	b.parentCallingAccount = true
 	resources, _, err = listS3Buckets(t, b, member, "")
 	require.NoError(t, err)
@@ -605,7 +613,7 @@ func TestS3BucketCallingAccountParentFollowsAccountIAM(t *testing.T) {
 // it synced before read as deleted, while a failed sync leaves C1's prior state.
 func TestS3MemberAccountListDeniedFailsSync(t *testing.T) {
 	fake := &fakeS3{listErr: s3ResponseError(errCodeAccessDenied, http.StatusForbidden, nil)}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "aws", "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	resources, _, err := listS3Buckets(t, b, member, "")
@@ -636,8 +644,41 @@ func TestS3MemberAccountAlwaysAnnounced(t *testing.T) {
 // The S3 provider resolves the connector's account through the shared, cached
 // caller identity instead of its own STS lookup.
 func TestS3ProviderUsesCachedCallerIdentity(t *testing.T) {
-	connector := &AWS{_callerIdentity: &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}}
-	id, err := newAWSS3ClientProvider(connector, nil).callingAccountID(context.Background())
+	connector := &AWS{_callerIdentity: &sts.GetCallerIdentityOutput{
+		Account: awsSdk.String(testCallingAccountID),
+		Arn:     awsSdk.String("arn:aws-cn:sts::" + testCallingAccountID + ":assumed-role/c1/session"),
+	}}
+	id, partition, err := newAWSS3ClientProvider(connector, nil).callingIdentity(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, testCallingAccountID, id)
+	require.Equal(t, "aws-cn", partition, "the partition comes from the caller's ARN")
+}
+
+// The bucket ID takes its partition from the caller's ARN, not from the
+// configured region: an aws-cn deployment without global-region must still
+// produce arn:aws-cn IDs, or adding the region later would change every ID.
+func TestS3BucketIDPartitionFromCaller(t *testing.T) {
+	fake := &fakeS3{
+		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("cn-bucket", "cn-north-1")}}},
+		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"cn-bucket": policyOK(`{}`)},
+	}
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID, partition: "aws-cn"}, "cn-north-1")
+
+	for _, parent := range []*v2.ResourceId{nil, {ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}} {
+		resources, _, err := listS3Buckets(t, b, parent, "")
+		require.NoError(t, err)
+		require.Len(t, resources, 1)
+		require.Equal(t, "arn:aws-cn:s3:::cn-bucket", resources[0].GetId().GetResource())
+		require.Equal(t, "arn:aws-cn:s3:::cn-bucket", profileOf(t, resources[0])[s3BucketARNProfileField])
+	}
+}
+
+func TestS3ProviderRejectsUnparseableCallerARN(t *testing.T) {
+	connector := &AWS{_callerIdentity: &sts.GetCallerIdentityOutput{
+		Account: awsSdk.String(testCallingAccountID),
+		Arn:     awsSdk.String("not-an-arn"),
+	}}
+	_, _, err := newAWSS3ClientProvider(connector, nil).callingIdentity(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "baton-aws:")
 }

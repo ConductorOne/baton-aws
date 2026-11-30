@@ -64,13 +64,28 @@ type s3BucketAPI interface {
 // a client for the bucket's own region.
 type s3ClientProvider interface {
 	client(ctx context.Context, accountID string, region string) (s3BucketAPI, error)
-	callingAccountID(ctx context.Context) (string, error)
+	// callingIdentity returns the connector's own account ID and the partition
+	// its credentials belong to, as AWS reports them.
+	callingIdentity(ctx context.Context) (accountID string, partition string, err error)
+}
+
+// bucketScope is the account one List call syncs. Named fields keep the member
+// account (which picks the client) apart from the owning account (which every
+// bucket is attributed to), two strings that are easy to swap.
+type bucketScope struct {
+	// memberAccountID is "" for the connector's own account.
+	memberAccountID string
+	// accountID owns the buckets: the member account, or the calling account.
+	accountID string
+	// partition is taken from the caller's ARN, never from configuration, so a
+	// bucket's resource ID cannot change when a region setting is added later.
+	partition string
+	parent    *v2.ResourceId
 }
 
 type s3BucketResourceType struct {
 	resourceType  *v2.ResourceType
 	clients       s3ClientProvider
-	partition     string
 	defaultRegion string
 
 	// parentCallingAccount makes the calling account's buckets children of
@@ -78,11 +93,10 @@ type s3BucketResourceType struct {
 	parentCallingAccount bool
 }
 
-func s3BucketBuilder(clients s3ClientProvider, partition string, defaultRegion string) *s3BucketResourceType {
+func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
 	return &s3BucketResourceType{
 		resourceType:  resourceTypeS3Bucket,
 		clients:       clients,
-		partition:     partition,
 		defaultRegion: defaultRegion,
 	}
 }
@@ -103,17 +117,27 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		bag.Push(pagination.PageState{ResourceTypeID: resourceTypeS3Bucket.Id})
 	}
 
-	memberAccountID := parentId.GetResource()
-	accountID := memberAccountID
-	if accountID == "" {
-		var err error
-		accountID, err = o.clients.callingAccountID(ctx)
-		if err != nil {
-			return nil, nil, err
+	// Role chaining cannot cross partitions, so member accounts share the
+	// caller's partition.
+	callingAccountID, partition, err := o.clients.callingIdentity(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	scope := bucketScope{
+		memberAccountID: parentId.GetResource(),
+		accountID:       parentId.GetResource(),
+		partition:       partition,
+		parent:          parentId,
+	}
+	if scope.accountID == "" {
+		scope.accountID = callingAccountID
+		if o.parentCallingAccount {
+			scope.parent = &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: callingAccountID}
 		}
 	}
+	accountID := scope.accountID
 
-	listClient, err := o.clients.client(ctx, memberAccountID, o.defaultRegion)
+	listClient, err := o.clients.client(ctx, scope.memberAccountID, o.defaultRegion)
 	if err != nil {
 		return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: failed to build S3 client for account %s: %w", accountID, err))
 	}
@@ -137,12 +161,7 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		}
 	}
 
-	bucketParent := parentId
-	if bucketParent == nil && o.parentCallingAccount {
-		bucketParent = &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: accountID}
-	}
-
-	rv, err := o.bucketResources(ctx, bucketParent, memberAccountID, accountID, resp.Buckets)
+	rv, err := o.bucketResources(ctx, scope, resp.Buckets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -164,8 +183,7 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 // failure cancels the remaining reads and fails the page.
 func (o *s3BucketResourceType) bucketResources(
 	ctx context.Context,
-	parentId *v2.ResourceId,
-	memberAccountID, accountID string,
+	scope bucketScope,
 	buckets []s3Types.Bucket,
 ) ([]*v2.Resource, error) {
 	// errgroup cancels the remaining reads on the first failure and returns that
@@ -180,14 +198,14 @@ func (o *s3BucketResourceType) bucketResources(
 		}
 		g.Go(func() error {
 			name := awsSdk.ToString(bucket.Name)
-			policy, err := o.readBucketPolicy(readCtx, memberAccountID, accountID, name, awsSdk.ToString(bucket.BucketRegion))
+			policy, err := o.readBucketPolicy(readCtx, scope, name, awsSdk.ToString(bucket.BucketRegion))
 			if err != nil {
 				return err
 			}
 			if policy.gone {
 				return nil
 			}
-			res, err := o.bucketResource(parentId, accountID, name, bucket.CreationDate, policy)
+			res, err := o.bucketResource(scope, name, bucket.CreationDate, policy)
 			if err != nil {
 				return err
 			}
@@ -218,7 +236,7 @@ func (o *s3BucketResourceType) bucketResources(
 	// say so once so the missing permission can be diagnosed.
 	if len(rv) > 0 && unavailable == len(rv) {
 		ctxzap.Extract(ctx).Info("baton-aws: no bucket policy on this page could be read; if no bucket denies reading its policy, check s3:GetBucketPolicy on the connector role",
-			zap.String("account_id", accountID),
+			zap.String("account_id", scope.accountID),
 			zap.Int("buckets", len(rv)),
 		)
 	}
@@ -249,13 +267,14 @@ type bucketPolicyResult struct {
 //
 // Throttling, 5xx and anything unexpected fail the page, so a sync never
 // records "no policy" on the strength of an error.
-func (o *s3BucketResourceType) readBucketPolicy(ctx context.Context, memberAccountID, accountID, bucket, region string) (bucketPolicyResult, error) {
+func (o *s3BucketResourceType) readBucketPolicy(ctx context.Context, scope bucketScope, bucket, region string) (bucketPolicyResult, error) {
+	accountID := scope.accountID
 	l := ctxzap.Extract(ctx).With(zap.String("bucket", bucket), zap.String("account_id", accountID))
 
 	if region == "" {
 		region = o.defaultRegion
 	}
-	out, err := o.getBucketPolicy(ctx, memberAccountID, accountID, bucket, region)
+	out, err := o.getBucketPolicy(ctx, scope, bucket, region)
 
 	// ListBuckets reports each bucket's region, so a redirect is not expected; if
 	// one arrives anyway, S3 names the right region in a header and the read is
@@ -270,7 +289,7 @@ func (o *s3BucketResourceType) readBucketPolicy(ctx context.Context, memberAccou
 			zap.String("bucket_region", redirectRegion),
 		)
 		region = redirectRegion
-		out, err = o.getBucketPolicy(ctx, memberAccountID, accountID, bucket, region)
+		out, err = o.getBucketPolicy(ctx, scope, bucket, region)
 	}
 
 	switch {
@@ -293,31 +312,31 @@ func (o *s3BucketResourceType) readBucketPolicy(ctx context.Context, memberAccou
 	}
 }
 
-func (o *s3BucketResourceType) getBucketPolicy(ctx context.Context, memberAccountID, accountID, bucket, region string) (*s3.GetBucketPolicyOutput, error) {
-	c, err := o.clients.client(ctx, memberAccountID, region)
+func (o *s3BucketResourceType) getBucketPolicy(ctx context.Context, scope bucketScope, bucket, region string) (*s3.GetBucketPolicyOutput, error) {
+	c, err := o.clients.client(ctx, scope.memberAccountID, region)
 	if err != nil {
-		return nil, wrapAWSError(fmt.Errorf("baton-aws: failed to build S3 client for account %s in %s: %w", accountID, region, err))
+		return nil, wrapAWSError(fmt.Errorf("baton-aws: failed to build S3 client for account %s in %s: %w", scope.accountID, region, err))
 	}
 	// ExpectedBucketOwner makes S3 refuse the read if the name now belongs to a
 	// different account (a deleted name can be re-created by anyone), instead of
 	// attributing another account's policy to this bucket.
 	return c.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
 		Bucket:              awsSdk.String(bucket),
-		ExpectedBucketOwner: awsSdk.String(accountID),
+		ExpectedBucketOwner: awsSdk.String(scope.accountID),
 	})
 }
 
 func (o *s3BucketResourceType) bucketResource(
-	parentId *v2.ResourceId,
-	accountID, name string,
+	scope bucketScope,
+	name string,
 	createdAt *time.Time,
 	policy bucketPolicyResult,
 ) (*v2.Resource, error) {
-	bucketARN := s3BucketARN(o.partition, name)
+	bucketARN := s3BucketARN(scope.partition, name)
 	profile := map[string]any{
 		s3BucketNameProfileField:         name,
 		s3BucketARNProfileField:          bucketARN,
-		s3BucketAccountIDProfileField:    accountID,
+		s3BucketAccountIDProfileField:    scope.accountID,
 		s3BucketRegionProfileField:       policy.region,
 		s3BucketPolicyStatusProfileField: policy.status,
 	}
@@ -327,7 +346,7 @@ func (o *s3BucketResourceType) bucketResource(
 
 	opts := []resourceSdk.ResourceOption{
 		resourceSdk.WithResourceProfile(profile),
-		resourceSdk.WithParentResourceID(parentId),
+		resourceSdk.WithParentResourceID(scope.parent),
 	}
 	if createdAt != nil && !createdAt.IsZero() {
 		opts = append(opts, resourceSdk.WithResourceCreatedAt(*createdAt))
@@ -435,10 +454,17 @@ func (p *awsS3ClientProvider) client(ctx context.Context, accountID string, regi
 	return c, nil
 }
 
-func (p *awsS3ClientProvider) callingAccountID(ctx context.Context) (string, error) {
+func (p *awsS3ClientProvider) callingIdentity(ctx context.Context) (string, string, error) {
 	identity, err := p.aws.callerIdentity(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return awsSdk.ToString(identity.Account), nil
+	callerARN, err := arn.Parse(awsSdk.ToString(identity.Arn))
+	if err != nil {
+		return "", "", fmt.Errorf("baton-aws: sts.GetCallerIdentity returned an unparseable ARN %q: %w", awsSdk.ToString(identity.Arn), err)
+	}
+	if callerARN.Partition == "" {
+		return "", "", fmt.Errorf("baton-aws: sts.GetCallerIdentity returned an ARN with no partition: %q", awsSdk.ToString(identity.Arn))
+	}
+	return awsSdk.ToString(identity.Account), callerARN.Partition, nil
 }
