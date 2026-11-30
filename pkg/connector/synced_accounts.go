@@ -29,9 +29,21 @@ func syncedAccountKey(accountID string) string {
 	return syncedAccountKeyPrefix + accountID
 }
 
+// storeFailureLogger logs a session-store failure. A nil logger writes every
+// failure at Warn.
+type storeFailureLogger func(ctx context.Context, msg string, err error)
+
+func (f storeFailureLogger) log(ctx context.Context, msg string, err error) {
+	if f == nil {
+		ctxzap.Extract(ctx).Warn(msg, zap.Error(err))
+		return
+	}
+	f(ctx, msg, err)
+}
+
 // rememberSyncedAccounts records accounts whose IAM data the sync reads. A
 // failure is logged and ignored: Grants then uses the own-account fallback.
-func rememberSyncedAccounts(ctx context.Context, ss sessions.SessionStore, accountIDs ...string) {
+func rememberSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFailure storeFailureLogger, accountIDs ...string) {
 	if ss == nil {
 		return
 	}
@@ -42,16 +54,14 @@ func rememberSyncedAccounts(ctx context.Context, ss sessions.SessionStore, accou
 		}
 	}
 	if err := ss.SetMany(ctx, values); err != nil {
-		ctxzap.Extract(ctx).Warn("baton-aws: recording the synced accounts failed, role grants use the role account only",
-			zap.Error(err),
-		)
+		onFailure.log(ctx, "baton-aws: recording the synced accounts failed, role grants use the role account only", err)
 	}
 }
 
 // loadSyncedAccounts returns which of the candidate accounts are synced. ready
 // is false when the set was never written or cannot be read; the caller then
 // uses the own-account fallback.
-func loadSyncedAccounts(ctx context.Context, ss sessions.SessionStore, candidates []string) (map[string]bool, bool) {
+func loadSyncedAccounts(ctx context.Context, ss sessions.SessionStore, onFailure storeFailureLogger, candidates []string) (map[string]bool, bool) {
 	if ss == nil {
 		return nil, false
 	}
@@ -62,9 +72,7 @@ func loadSyncedAccounts(ctx context.Context, ss sessions.SessionStore, candidate
 	}
 	found, _, err := ss.GetMany(ctx, keys)
 	if err != nil {
-		ctxzap.Extract(ctx).Warn("baton-aws: reading the synced accounts failed, role grants use the role account only",
-			zap.Error(err),
-		)
+		onFailure.log(ctx, "baton-aws: reading the synced accounts failed, role grants use the role account only", err)
 		return nil, false
 	}
 	if _, ok := found[syncedAccountsReadyKey]; !ok {
@@ -122,6 +130,7 @@ type skipTracker struct {
 	rolesSeen      int
 	rolesSkips     int
 	fallbackLogged bool
+	storeFailures  int
 }
 
 func newSkipTracker() *skipTracker {
@@ -138,6 +147,22 @@ func (t *skipTracker) firstFallback() bool {
 	}
 	t.fallbackLogged = true
 	return true
+}
+
+// storeFailure logs a session-store failure. The first one of a sync is a Warn;
+// later ones are Debug lines with the running count, so a store outage does not
+// write one Warn for every role or user page.
+func (t *skipTracker) storeFailure(ctx context.Context, msg string, err error) {
+	t.mu.Lock()
+	t.storeFailures++
+	n := t.storeFailures
+	t.mu.Unlock()
+	l := ctxzap.Extract(ctx)
+	if n == 1 {
+		l.Warn(msg, zap.Error(err), zap.Int("total_occurrences", n))
+		return
+	}
+	l.Debug(msg, zap.Error(err), zap.Int("total_occurrences", n))
 }
 
 func (t *skipTracker) record(ctx context.Context, counts skipCounts) {

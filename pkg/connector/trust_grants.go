@@ -94,14 +94,23 @@ func classifyTrustPrincipals(tp trustPrincipals, ctx trustGrantContext) ([]princ
 
 // grantsForTrust builds the role "assignment" grants for the principals of a
 // trust policy. It is a pure function, so tests need no AWS client. Role
-// principals get GrantExpandable.
-func grantsForTrust(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext) ([]*v2.Grant, skipCounts, error) {
+// principals get GrantExpandable. A principal that has no valid resource ID is
+// skipped and counted as unsupported, so it cannot drop the other grants.
+func grantsForTrust(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext) ([]*v2.Grant, skipCounts) {
+	return grantsForTrustWith(role, tp, ctx, resourceSdk.NewResourceID)
+}
+
+// newPrincipalID builds the resource ID of a principal. It is a seam for tests.
+type newPrincipalID func(*v2.ResourceType, any) (*v2.ResourceId, error)
+
+func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
 	refs, skips := classifyTrustPrincipals(tp, ctx)
 	grants := make([]*v2.Grant, 0, len(refs))
 	for _, ref := range refs {
-		principal, err := resourceSdk.NewResourceID(ref.resourceType, ref.id)
+		principal, err := newID(ref.resourceType, ref.id)
 		if err != nil {
-			return nil, skips, fmt.Errorf("baton-aws: failed to create principal resource id %q: %w", ref.id, err)
+			skips.Unsupported++
+			continue
 		}
 		var grantAnnos annotations.Annotations
 		if ref.resourceType == resourceTypeRole {
@@ -117,5 +126,5 @@ func grantsForTrust(role *v2.Resource, tp trustPrincipals, ctx trustGrantContext
 		}
 		grants = append(grants, g)
 	}
-	return grants, skips, nil
+	return grants, skips
 }

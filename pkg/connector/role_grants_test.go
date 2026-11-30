@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"sort"
 	"sync"
@@ -230,8 +231,7 @@ func TestGrantsForTrust_Golden(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tp, err := extractTrustPrincipalsByKind(tt.doc)
 			require.NoError(t, err)
-			grants, skips, err := grantsForTrust(role, tp, ctx)
-			require.NoError(t, err)
+			grants, skips := grantsForTrust(role, tp, ctx)
 			assert.Equal(t, tt.wantIDs, principalIDs(grants))
 			assert.Equal(t, tt.wantSkips, skips)
 
@@ -283,24 +283,24 @@ func TestSyncedAccountsStore(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("missing marker means not ready", func(t *testing.T) {
-		_, ready := loadSyncedAccounts(ctx, newMemorySessionStore(), []string{testSyncedAcct})
+		_, ready := loadSyncedAccounts(ctx, newMemorySessionStore(), nil, []string{testSyncedAcct})
 		assert.False(t, ready)
 	})
 	t.Run("nil store means not ready", func(t *testing.T) {
-		_, ready := loadSyncedAccounts(ctx, nil, []string{testSyncedAcct})
+		_, ready := loadSyncedAccounts(ctx, nil, nil, []string{testSyncedAcct})
 		assert.False(t, ready)
 	})
 	t.Run("write then read", func(t *testing.T) {
 		ss := newMemorySessionStore()
-		rememberSyncedAccounts(ctx, ss, testRoleAcct, testSyncedAcct, "")
-		synced, ready := loadSyncedAccounts(ctx, ss, []string{testSyncedAcct, testOtherAcct})
+		rememberSyncedAccounts(ctx, ss, nil, testRoleAcct, testSyncedAcct, "")
+		synced, ready := loadSyncedAccounts(ctx, ss, nil, []string{testSyncedAcct, testOtherAcct})
 		require.True(t, ready)
 		assert.True(t, synced[testSyncedAcct])
 		assert.False(t, synced[testOtherAcct])
 	})
 	t.Run("store failure falls back", func(t *testing.T) {
-		rememberSyncedAccounts(ctx, &failingSessionStore{}, testRoleAcct)
-		_, ready := loadSyncedAccounts(ctx, &failingSessionStore{}, []string{testRoleAcct})
+		rememberSyncedAccounts(ctx, &failingSessionStore{}, nil, testRoleAcct)
+		_, ready := loadSyncedAccounts(ctx, &failingSessionStore{}, nil, []string{testRoleAcct})
 		assert.False(t, ready)
 	})
 }
@@ -327,7 +327,7 @@ func TestTrustGrantContext_FallbackLogsOncePerSync(t *testing.T) {
 	assert.Equal(t, 2, logs.Len())
 
 	ss := newMemorySessionStore()
-	rememberSyncedAccounts(ctx, ss, testSyncedAcct)
+	rememberSyncedAccounts(ctx, ss, nil, testSyncedAcct)
 	tc = o.trustGrantContext(ctx, resourceSdk.SyncOpAttrs{Session: ss, SyncID: "sync-3"}, testRoleAcct, tp)
 	assert.True(t, tc.isSynced(testSyncedAcct))
 	assert.Equal(t, 2, logs.Len(), "no log when the set is known")
@@ -462,3 +462,52 @@ func (c *logRecorder) Write(e zapcore.Entry, f []zapcore.Field) error {
 	return nil
 }
 func (c *logRecorder) Sync() error { return nil }
+
+func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
+	ctx := trustGrantContext{roleAccountID: testRoleAcct, syncedAccounts: map[string]bool{testSyncedAcct: true}}
+	role := testRole(t)
+	good := "arn:aws:iam::" + testSyncedAcct + ":role/good"
+	bad := "arn:aws:iam::" + testSyncedAcct + ":role/bad"
+	good2 := "arn:aws:iam::" + testSyncedAcct + ":user/good2"
+	tp := trustPrincipals{aws: []string{good, bad, good2}}
+
+	newID := func(rt *v2.ResourceType, id any) (*v2.ResourceId, error) {
+		if id == bad {
+			return nil, errors.New("injected failure")
+		}
+		return resourceSdk.NewResourceID(rt, id)
+	}
+	grants, skips := grantsForTrustWith(role, tp, ctx, newID)
+	assert.Equal(t, []string{"iam_user=" + good2, "role=" + good}, principalIDs(grants))
+	assert.Equal(t, skipCounts{Unsupported: 1}, skips)
+}
+
+func TestSessionStoreFailuresWarnOncePerSync(t *testing.T) {
+	core, logs := newLogRecorder()
+	ctx := ctxWithLogger(zap.New(core))
+	s := &syncSkips{}
+	failing := &failingSessionStore{}
+	count := func(l zapcore.Level) int {
+		n := 0
+		for _, e := range logs.All() {
+			if e.Level == l {
+				n++
+			}
+		}
+		return n
+	}
+	warns := func() int { return count(zapcore.WarnLevel) }
+
+	for i := 0; i < 20; i++ {
+		rememberSyncedAccounts(ctx, failing, s.forSync("sync-1").storeFailure, testRoleAcct)
+		_, ready := loadSyncedAccounts(ctx, failing, s.forSync("sync-1").storeFailure, []string{testRoleAcct})
+		assert.False(t, ready)
+	}
+	assert.Equal(t, 1, warns(), "one Warn for each sync")
+	assert.Equal(t, 39, count(zapcore.DebugLevel))
+	all := logs.All()
+	assert.EqualValues(t, 40, all[len(all)-1].ContextMap()["total_occurrences"])
+
+	rememberSyncedAccounts(ctx, failing, s.forSync("sync-2").storeFailure, testRoleAcct)
+	assert.Equal(t, 2, warns(), "a new sync warns again")
+}

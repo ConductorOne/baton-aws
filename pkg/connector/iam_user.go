@@ -32,6 +32,9 @@ type iamUserResourceType struct {
 	// otherwise, which falls the lookup back to the account alias.
 	orgClient   orgsAPI
 	orgAccounts orgAccountNameCache
+	// skips is shared with the role builder, so session-store failures log
+	// once per sync across both.
+	skips *syncSkips
 
 	syncIAMPolicyGrants bool
 }
@@ -104,7 +107,7 @@ func (o *iamUserResourceType) List(ctx context.Context, parentId *v2.ResourceId,
 			userAccountIDs = append(userAccountIDs, acct)
 		}
 	}
-	rememberSyncedAccounts(ctx, opts.Session, userAccountIDs...)
+	rememberSyncedAccounts(ctx, opts.Session, o.skips.forSync(opts.SyncID).storeFailure, userAccountIDs...)
 	for _, user := range resp.Users {
 		annos := &v2.V1Identifier{
 			Id: awsSdk.ToString(user.Arn),
@@ -480,6 +483,7 @@ func iamUserBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, a
 		awsClientFactory:    awsClientFactory,
 		aws:                 aws,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
+		skips:               &syncSkips{},
 	}
 	// Assigning a nil *organizations.Client would leave a non-nil interface
 	// holding a nil pointer, which panics on first call.
