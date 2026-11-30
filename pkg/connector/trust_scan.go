@@ -11,6 +11,7 @@ import (
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
 )
@@ -115,127 +116,251 @@ func scanTrust(accounts []scannedAccount, parents accountParents, onError func(a
 	return acc.result(parents)
 }
 
-// listRolesTrust pages through iam:ListRoles and adds the trust policy of each
-// role to the accumulator.
-func listRolesTrust(ctx context.Context, client iam.ListRolesAPIClient, accountID string, acc *trustAccumulator) error {
-	l := ctxzap.Extract(ctx)
-	paginator := iam.NewListRolesPaginator(client, &iam.ListRolesInput{})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return wrapAWSError(fmt.Errorf("baton-aws: iam.ListRoles failed for trust scan: %w", err))
-		}
-		for _, role := range page.Roles {
-			if role.AssumeRolePolicyDocument == nil {
-				continue
-			}
-			if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument)); err != nil {
-				l.Warn("baton-aws: failed to parse trust policy, skipping it in the trust scan",
-					zap.String("account_id", accountID),
-					zap.String("role_arn", awsSdk.ToString(role.Arn)),
-					zap.Error(err),
-				)
-			}
-		}
-	}
-	return nil
-}
-
-// trustScanSource is the thin wrapper around the AWS calls. It reads the same
-// accounts as the role List: every account that the connector can assume into
-// when cross-account IAM is on, and the account of the caller otherwise.
+// trustScanSource reads the trust policies of the accounts that the role List
+// reads, one account page at a time. The account set is the same as the one of
+// the role List:
+//   - the account of the caller, read with the connector's own IAM client
+//     (the role List with no parent, role.go List);
+//   - when cross-account IAM is on (shouldSyncCrossAccountIAM), every account of
+//     ListAccounts that the connector can assume into (the account_iam children,
+//     account_iam.go parseAssumeRole), read with GetIAMClient (the role List with
+//     an account_iam parent, role.go List).
+//
+// An account that GetIAMClient cannot reach is skipped, as account_iam skips it.
+// A ListRoles failure fails the page, as it fails the role List.
 type trustScanSource struct {
-	aws *AWS
+	crossAccount bool
+	orgsEnabled  bool
+
+	ownIAM        iam.ListRolesAPIClient
+	orgs          awsOrgs.ListAccountsAPIClient
+	callerAccount func(ctx context.Context) (string, error)
+	iamForAccount func(ctx context.Context, accountID string) (iam.ListRolesAPIClient, error)
+
+	mu     sync.Mutex
+	syncID string
+	plan   *trustScanPlan
 }
 
-func (s *trustScanSource) scan(ctx context.Context) (scanResult, error) {
-	c := s.aws
-	l := ctxzap.Extract(ctx)
-	acc := newTrustAccumulator()
-	parents := accountParents{ids: map[string]bool{}}
-
-	needOwnID := c.shouldSyncCrossAccountIAM() || c.orgsEnabled
-	var ownID string
-	if needOwnID {
-		stsClient, err := c.getSTSClient(ctx)
-		if err != nil {
-			return scanResult{}, fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
-		}
-		identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-		if err != nil {
-			return scanResult{}, wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
-		}
-		ownID = awsSdk.ToString(identity.Account)
+func newTrustScanSource(c *AWS) *trustScanSource {
+	return &trustScanSource{
+		crossAccount: c.shouldSyncCrossAccountIAM(),
+		orgsEnabled:  c.orgsEnabled,
+		ownIAM:       c.iamClient,
+		orgs:         c.orgClient,
+		callerAccount: func(ctx context.Context) (string, error) {
+			stsClient, err := c.getSTSClient(ctx)
+			if err != nil {
+				return "", fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
+			}
+			identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+			if err != nil {
+				return "", wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
+			}
+			return awsSdk.ToString(identity.Account), nil
+		},
+		iamForAccount: func(ctx context.Context, accountID string) (iam.ListRolesAPIClient, error) {
+			return c.awsClientFactory.GetIAMClient(ctx, accountID)
+		},
 	}
+}
 
-	// The account of the caller is always scanned: the role List reads it with
-	// the connector's own IAM client.
-	if err := listRolesTrust(ctx, c.iamClient, ownID, acc); err != nil {
-		return scanResult{}, err
+// trustScanPlan is the account list of one sync. It holds account IDs only, no
+// trust policy. others is sorted, so a page token that names an account stays
+// valid if a resumed sync builds the plan again.
+type trustScanPlan struct {
+	ownID        string
+	others       []string
+	parentType   *v2.ResourceType
+	assumable    map[string]bool
+	assumeFailed map[string]bool
+}
+
+// planFor builds the account list once for each sync.
+func (s *trustScanSource) planFor(ctx context.Context, syncID string) (*trustScanPlan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.plan != nil && s.syncID == syncID {
+		return s.plan, nil
 	}
-
+	plan := &trustScanPlan{assumable: map[string]bool{}, assumeFailed: map[string]bool{}}
+	if s.crossAccount || s.orgsEnabled {
+		ownID, err := s.callerAccount(ctx)
+		if err != nil {
+			return nil, err
+		}
+		plan.ownID = ownID
+	}
 	switch {
-	case c.shouldSyncCrossAccountIAM():
-		parents.resourceType = resourceTypeAccountIam
-		paginator := awsOrgs.NewListAccountsPaginator(c.orgClient, &awsOrgs.ListAccountsInput{})
+	case s.crossAccount:
+		plan.parentType = resourceTypeAccountIam
+		seen := map[string]bool{plan.ownID: true}
+		paginator := awsOrgs.NewListAccountsPaginator(s.orgs, &awsOrgs.ListAccountsInput{})
 		for paginator.HasMorePages() {
 			page, err := paginator.NextPage(ctx)
 			if err != nil {
-				return scanResult{}, wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
+				return nil, wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
 			}
 			for _, account := range page.Accounts {
 				id := awsSdk.ToString(account.Id)
-				if id == ownID {
-					parents.ids[id] = true
+				if id == "" || seen[id] {
 					continue
 				}
-				client, err := c.awsClientFactory.GetIAMClient(ctx, id)
-				if err != nil {
-					l.Info("baton-aws: skipping account in trust scan", zap.String("accountId", id), zap.Error(err))
-					continue
-				}
-				if err := listRolesTrust(ctx, client, id, acc); err != nil {
-					return scanResult{}, err
-				}
-				parents.ids[id] = true
+				seen[id] = true
+				plan.others = append(plan.others, id)
 			}
 		}
-	case c.orgsEnabled:
+		sort.Strings(plan.others)
+	case s.orgsEnabled:
 		// Organizations and Identity Center without cross-account IAM: only the
 		// account of the caller has roles, and it has an account resource.
-		parents.resourceType = resourceTypeAccount
-		parents.ids[ownID] = true
+		plan.parentType = resourceTypeAccount
 	}
-
-	return acc.result(parents), nil
+	s.syncID = syncID
+	s.plan = plan
+	return plan, nil
 }
 
-// trustScanCache runs the scan once for each sync and shares the result with
-// the builders of every type that comes from the scan. The SDK calls List once
-// for each type, so without the cache the scan would run more than once. A
-// failed scan is not cached.
-type trustScanCache struct {
-	mu     sync.Mutex
-	load   func(ctx context.Context) (scanResult, error)
-	syncID string
-	result *scanResult
-}
-
-func newTrustScanCache(load func(ctx context.Context) (scanResult, error)) *trustScanCache {
-	return &trustScanCache{load: load}
-}
-
-func (c *trustScanCache) get(ctx context.Context, syncID string) (scanResult, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.result != nil && c.syncID == syncID {
-		return *c.result, nil
+// next returns the account after current: the first other account when current
+// is the caller account, else the first other account after current in ID order.
+func (p *trustScanPlan) next(current string) (string, bool) {
+	if current == p.ownID {
+		if len(p.others) == 0 {
+			return "", false
+		}
+		return p.others[0], true
 	}
-	rv, err := c.load(ctx)
+	i := sort.SearchStrings(p.others, current)
+	if i < len(p.others) && p.others[i] == current {
+		i++
+	}
+	if i >= len(p.others) {
+		return "", false
+	}
+	return p.others[i], true
+}
+
+// client returns the IAM client of an account, or nil when the connector cannot
+// assume into it. The answer is the same for the whole sync, so the parent of a
+// provider does not depend on the page order.
+func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accountID string) iam.ListRolesAPIClient {
+	if accountID == plan.ownID {
+		return s.ownIAM
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if plan.assumeFailed[accountID] {
+		return nil
+	}
+	client, err := s.iamForAccount(ctx, accountID)
 	if err != nil {
-		return scanResult{}, err
+		ctxzap.Extract(ctx).Info("baton-aws: skipping account in trust scan",
+			zap.String("accountId", accountID), zap.Error(err))
+		plan.assumeFailed[accountID] = true
+		return nil
 	}
-	c.syncID = syncID
-	c.result = &rv
-	return rv, nil
+	plan.assumable[accountID] = true
+	return client
+}
+
+// scanned says whether the scan reads the account and the sync emits an account
+// resource for it. Only then does a provider of that account get the parent.
+func (s *trustScanSource) scanned(ctx context.Context, plan *trustScanPlan, accountID string) bool {
+	if plan.parentType == nil || accountID == "" {
+		return false
+	}
+	if accountID == plan.ownID {
+		return true
+	}
+	i := sort.SearchStrings(plan.others, accountID)
+	if i >= len(plan.others) || plan.others[i] != accountID {
+		return false
+	}
+	return s.client(ctx, plan, accountID) != nil
+}
+
+// page scans one account, or one ListRoles page of it. pageToken is empty for
+// the first page. The next token names the account and role marker to read
+// next, and is empty after the last page.
+func (s *trustScanSource) page(ctx context.Context, syncID, pageToken string) (scanResult, string, error) {
+	plan, err := s.planFor(ctx, syncID)
+	if err != nil {
+		return scanResult{}, "", err
+	}
+
+	bag := &pagination.Bag{}
+	if err := bag.Unmarshal(pageToken); err != nil {
+		return scanResult{}, "", err
+	}
+	account, marker := plan.ownID, ""
+	if cur := bag.Current(); cur != nil {
+		account, marker = cur.ResourceID, cur.Token
+	}
+
+	nextAccount := func() (string, error) {
+		id, ok := plan.next(account)
+		if !ok {
+			return "", nil
+		}
+		return marshalScanState(id, "")
+	}
+
+	known := account == plan.ownID
+	if !known {
+		i := sort.SearchStrings(plan.others, account)
+		known = i < len(plan.others) && plan.others[i] == account
+	}
+	var client iam.ListRolesAPIClient
+	if known {
+		client = s.client(ctx, plan, account)
+	}
+	if client == nil {
+		token, err := nextAccount()
+		return scanResult{}, token, err
+	}
+
+	input := &iam.ListRolesInput{}
+	if marker != "" {
+		input.Marker = awsSdk.String(marker)
+	}
+	resp, err := client.ListRoles(ctx, input)
+	if err != nil {
+		return scanResult{}, "", wrapAWSError(fmt.Errorf("baton-aws: iam.ListRoles failed for trust scan: %w", err))
+	}
+
+	l := ctxzap.Extract(ctx)
+	acc := newTrustAccumulator()
+	for _, role := range resp.Roles {
+		if role.AssumeRolePolicyDocument == nil {
+			continue
+		}
+		if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument)); err != nil {
+			l.Warn("baton-aws: failed to parse trust policy, skipping it in the trust scan",
+				zap.String("account_id", account),
+				zap.String("role_arn", awsSdk.ToString(role.Arn)),
+				zap.Error(err),
+			)
+		}
+	}
+
+	parents := accountParents{resourceType: plan.parentType, ids: map[string]bool{}}
+	for _, p := range acc.providers {
+		if p.accountID != "" && s.scanned(ctx, plan, p.accountID) {
+			parents.ids[p.accountID] = true
+		}
+	}
+	result := acc.result(parents)
+
+	if resp.IsTruncated && resp.Marker != nil {
+		token, err := marshalScanState(account, awsSdk.ToString(resp.Marker))
+		return result, token, err
+	}
+	token, err := nextAccount()
+	return result, token, err
+}
+
+func marshalScanState(account, marker string) (string, error) {
+	bag := &pagination.Bag{}
+	bag.Push(pagination.PageState{ResourceTypeID: "trust_scan_account", ResourceID: account, Token: marker})
+	return bag.Marshal()
 }

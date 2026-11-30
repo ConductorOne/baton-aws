@@ -13,10 +13,10 @@ import (
 // name. The grants to the roles live on the role resource type.
 type servicePrincipalResourceType struct {
 	resourceType *v2.ResourceType
-	scan         *trustScanCache
+	scan         *trustScanSource
 }
 
-func servicePrincipalBuilder(scan *trustScanCache) *servicePrincipalResourceType {
+func servicePrincipalBuilder(scan *trustScanSource) *servicePrincipalResourceType {
 	return &servicePrincipalResourceType{resourceType: resourceTypeServicePrincipal, scan: scan}
 }
 
@@ -28,11 +28,18 @@ func (o *servicePrincipalResourceType) List(ctx context.Context, parentId *v2.Re
 	if parentId != nil {
 		return nil, nil, nil
 	}
-	result, err := o.scan.get(ctx, opts.SyncID)
+	result, next, err := o.scan.page(ctx, opts.SyncID, opts.PageToken.Token)
 	if err != nil {
 		return nil, nil, err
 	}
-	return servicePrincipalResources(result.services)
+	rv, _, err := servicePrincipalResources(result.services)
+	if err != nil {
+		return nil, nil, err
+	}
+	if next == "" {
+		return rv, nil, nil
+	}
+	return rv, &resourceSdk.SyncOpResults{NextPageToken: next}, nil
 }
 
 func servicePrincipalResources(services []serviceRef) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {

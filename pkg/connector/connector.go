@@ -640,7 +640,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	// Both types come from one scan of the role trust policies. They are opt-in,
 	// so they register only when the sync emits them.
 	if c.trustGrantScope.servicePrincipals || c.trustGrantScope.identityProviders {
-		scan := newTrustScanCache((&trustScanSource{aws: c}).scan)
+		scan := newTrustScanSource(c)
 		if c.trustGrantScope.servicePrincipals {
 			rs = append(rs, servicePrincipalBuilder(scan))
 		}

@@ -13,10 +13,10 @@ import (
 // no new permission. The grants to the roles live on the role resource type.
 type identityProviderResourceType struct {
 	resourceType *v2.ResourceType
-	scan         *trustScanCache
+	scan         *trustScanSource
 }
 
-func identityProviderBuilder(scan *trustScanCache) *identityProviderResourceType {
+func identityProviderBuilder(scan *trustScanSource) *identityProviderResourceType {
 	return &identityProviderResourceType{resourceType: resourceTypeIdentityProvider, scan: scan}
 }
 
@@ -28,11 +28,18 @@ func (o *identityProviderResourceType) List(ctx context.Context, parentId *v2.Re
 	if parentId != nil {
 		return nil, nil, nil
 	}
-	result, err := o.scan.get(ctx, opts.SyncID)
+	result, next, err := o.scan.page(ctx, opts.SyncID, opts.PageToken.Token)
 	if err != nil {
 		return nil, nil, err
 	}
-	return identityProviderResources(result.providers)
+	rv, _, err := identityProviderResources(result.providers)
+	if err != nil {
+		return nil, nil, err
+	}
+	if next == "" {
+		return rv, nil, nil
+	}
+	return rv, &resourceSdk.SyncOpResults{NextPageToken: next}, nil
 }
 
 func identityProviderResources(providers []scannedProvider) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {

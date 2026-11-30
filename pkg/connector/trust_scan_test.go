@@ -1,17 +1,12 @@
 package connector
 
 import (
-	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/iam"
-	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -353,63 +348,6 @@ func TestNewTypesAreOptInAndNotChildren(t *testing.T) {
 		assert.NotContains(t, string(b), "resourceTypeServicePrincipal", file)
 		assert.NotContains(t, string(b), "resourceTypeIdentityProvider", file)
 	}
-}
-
-type fakeListRoles struct {
-	pages []iam.ListRolesOutput
-	calls int
-	err   error
-}
-
-func (f *fakeListRoles) ListRoles(_ context.Context, _ *iam.ListRolesInput, _ ...func(*iam.Options)) (*iam.ListRolesOutput, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.calls >= len(f.pages) {
-		return nil, errors.New("too many ListRoles calls")
-	}
-	page := f.pages[f.calls]
-	f.calls++
-	return &page, nil
-}
-
-func TestListRolesTrustPaginates(t *testing.T) {
-	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
-	ec2 := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
-	f := &fakeListRoles{pages: []iam.ListRolesOutput{
-		{Roles: []iamTypes.Role{{AssumeRolePolicyDocument: awsSdk.String(lambda)}}, IsTruncated: true, Marker: awsSdk.String("m1")},
-		{Roles: []iamTypes.Role{{AssumeRolePolicyDocument: awsSdk.String(ec2)}, {AssumeRolePolicyDocument: awsSdk.String("%7Bbad%7D")}}},
-	}}
-	acc := newTrustAccumulator()
-	require.NoError(t, listRolesTrust(context.Background(), f, testRoleAcct, acc))
-	assert.Equal(t, 2, f.calls)
-	assert.Len(t, acc.result(accountParents{}).services, 2)
-
-	f = &fakeListRoles{err: errors.New("boom")}
-	require.Error(t, listRolesTrust(context.Background(), f, testRoleAcct, newTrustAccumulator()))
-}
-
-func TestTrustScanCacheRunsOncePerSync(t *testing.T) {
-	calls := 0
-	c := newTrustScanCache(func(context.Context) (scanResult, error) {
-		calls++
-		return scanResult{services: []serviceRef{{id: "service:a"}}}, nil
-	})
-	for i := 0; i < 3; i++ {
-		r, err := c.get(context.Background(), "sync-1")
-		require.NoError(t, err)
-		assert.Len(t, r.services, 1)
-	}
-	assert.Equal(t, 1, calls)
-	_, err := c.get(context.Background(), "sync-2")
-	require.NoError(t, err)
-	assert.Equal(t, 2, calls, "a new sync scans again")
-
-	failing := newTrustScanCache(func(context.Context) (scanResult, error) { calls++; return scanResult{}, errors.New("x") })
-	_, err = failing.get(context.Background(), "s")
-	require.Error(t, err)
-	_, err = failing.get(context.Background(), "s")
-	require.Error(t, err)
 }
 
 func TestCapabilitiesFileMatchesBinary(t *testing.T) {
