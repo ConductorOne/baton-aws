@@ -33,6 +33,12 @@ func TestIAMGlobMatch(t *testing.T) {
 		{"literal brackets are not special", "[a]", "a", false},
 		{"literal backslash is not special", `\a`, "a", false},
 		{"literal dot is not special", "a.c", "abc", false},
+		{"two stars with a gap", "a*b*c", "axxbyyc", true},
+		{"two stars, missing tail", "a*b*c", "axxbyy", false},
+		{"question mark in the middle", "a?c", "abc", true},
+		{"question mark needs a char", "a?c", "ac", false},
+		{"equal strings", "abc", "abc", true},
+		{"input longer than pattern", "abc", "abcd", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

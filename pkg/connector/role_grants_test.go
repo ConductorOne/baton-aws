@@ -92,16 +92,6 @@ func TestHasAssumeRoleAction(t *testing.T) {
 	}
 }
 
-func TestIamGlobMatch(t *testing.T) {
-	assert.True(t, iamGlobMatch("*", ""))
-	assert.True(t, iamGlobMatch("a*b*c", "aXXbYYc"))
-	assert.False(t, iamGlobMatch("a*b*c", "aXXbYY"))
-	assert.True(t, iamGlobMatch("a?c", "abc"))
-	assert.False(t, iamGlobMatch("a?c", "ac"))
-	assert.True(t, iamGlobMatch("abc", "abc"))
-	assert.False(t, iamGlobMatch("abc", "abcd"))
-}
-
 func TestExtractTrustPrincipalsByKind_DocumentShapes(t *testing.T) {
 	user := "arn:aws:iam::" + testRoleAcct + ":user/alice"
 
@@ -138,16 +128,65 @@ func TestExtractTrustPrincipalsByKind_DocumentShapes(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"*"}, tp.aws)
 	})
-	t.Run("grant wrapper and classifier share the rule", func(t *testing.T) {
-		doc := trustDoc(t, allowStmt("STS:ASSUMEROLEWITHSAML", awsPrincipal(user)))
-		got, err := extractTrustPrincipals(doc)
-		require.NoError(t, err)
-		assert.Equal(t, []string{user}, got)
+}
+
+func TestExtractTrustPrincipalsByKind_ActionPairing(t *testing.T) {
+	user := "arn:aws:iam::" + testRoleAcct + ":user/alice"
+	tests := []struct {
+		name      string
+		action    any
+		wantGrant bool // the AWS principal is in assumeRoleAWS
+	}{
+		{"AssumeRole", "sts:AssumeRole", true},
+		{"SAML only", "sts:AssumeRoleWithSAML", false},
+		{"WebIdentity only", "sts:AssumeRoleWithWebIdentity", false},
+		{"AssumeRoleWith glob", "sts:AssumeRoleWith*", false},
+		{"service glob", "sts:*", true},
+		{"global glob", "*", true},
+		{"AssumeRole glob", "sts:AssumeRole*", true},
+		{"other case", "STS:assumerole", true},
+		{"SAML and AssumeRole", []string{"sts:AssumeRoleWithSAML", "sts:AssumeRole"}, true},
+		{"tag session only", "sts:TagSession", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp, err := extractTrustPrincipalsByKind(trustDoc(t, allowStmt(tt.action, awsPrincipal(user))))
+			require.NoError(t, err)
+			if tt.wantGrant {
+				assert.Equal(t, []string{user}, tp.assumeRoleAWS)
+			} else {
+				assert.Empty(t, tp.assumeRoleAWS)
+			}
+		})
+	}
+
+	t.Run("NHI classifier still sees all three actions", func(t *testing.T) {
+		for _, action := range []string{"sts:AssumeRole", "sts:AssumeRoleWithSAML", "sts:AssumeRoleWithWebIdentity"} {
+			tp, err := extractTrustPrincipalsByKind(trustDoc(t, allowStmt(action, awsPrincipal(user))))
+			require.NoError(t, err)
+			assert.Equal(t, []string{user}, tp.aws, action)
+		}
 	})
-	t.Run("empty strings are dropped by the wrapper", func(t *testing.T) {
-		got, err := extractTrustPrincipals(trustDoc(t, allowStmt("sts:AssumeRole", awsPrincipal("", user))))
+
+	t.Run("Federated principals pair with their own action", func(t *testing.T) {
+		saml := "arn:aws:iam::" + testRoleAcct + ":saml-provider/idp"
+		oidc := "arn:aws:iam::" + testRoleAcct + ":oidc-provider/example.com"
+		tp, err := extractTrustPrincipalsByKind(trustDoc(t,
+			allowStmt("sts:AssumeRoleWithSAML", map[string]any{"Federated": saml}),
+			allowStmt("sts:AssumeRoleWithWebIdentity", map[string]any{"Federated": oidc}),
+		))
 		require.NoError(t, err)
-		assert.Equal(t, []string{user}, got)
+		assert.Equal(t, []string{saml}, tp.samlFederated)
+		assert.Equal(t, []string{oidc}, tp.webIdentityFederated)
+		assert.ElementsMatch(t, []string{saml, oidc}, tp.federated)
+		assert.Empty(t, tp.assumeRoleAWS)
+	})
+
+	t.Run("Service principals pair with AssumeRole", func(t *testing.T) {
+		svc := map[string]any{"Service": "lambda.amazonaws.com"}
+		tp, err := extractTrustPrincipalsByKind(trustDoc(t, allowStmt("sts:AssumeRole", svc)))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"lambda.amazonaws.com"}, tp.assumeRoleService)
 	})
 }
 
@@ -180,7 +219,7 @@ func TestClassifyTrustPrincipals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			refs, skips := classifyTrustPrincipals(trustPrincipals{aws: tt.aws})
+			refs, skips := classifyTrustPrincipals(trustPrincipals{assumeRoleAWS: tt.aws})
 			var ids []string
 			for _, r := range refs {
 				ids = append(ids, r.resourceType.Id+"="+r.id)
@@ -406,7 +445,7 @@ func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
 	good := "arn:aws:iam::" + testPeerAcct + ":role/good"
 	bad := "arn:aws:iam::" + testPeerAcct + ":role/bad"
 	good2 := "arn:aws:iam::" + testPeerAcct + ":user/good2"
-	tp := trustPrincipals{aws: []string{good, bad, good2}}
+	tp := trustPrincipals{assumeRoleAWS: []string{good, bad, good2}}
 
 	newID := func(rt *v2.ResourceType, id any) (*v2.ResourceId, error) {
 		if id == bad {
@@ -422,7 +461,7 @@ func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
 func TestGrantsForTrust_RolePrincipalInAnotherAccountGivesGrant(t *testing.T) {
 	role := testRole(t)
 	elsewhere := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
-	tp := trustPrincipals{aws: []string{elsewhere}}
+	tp := trustPrincipals{assumeRoleAWS: []string{elsewhere}}
 
 	grants, skips := grantsForTrust(role, tp)
 	assert.Equal(t, []string{"role=" + elsewhere}, principalIDs(grants))

@@ -583,7 +583,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	l := ctxzap.Extract(ctx)
 	rs := []connectorbuilder.ResourceSyncerV2{
 		c.iamUserSyncer(),
-		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags, &syncSkips{}),
+		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags),
 		iamGroupBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants),
 		iamPolicyBuilder(c.iamClient, c.awsClientFactory, c.syncOnlyAttachedPolicies),
 		// ssoAdminClient/identityInstance are nil when SSO is disabled; the inline
@@ -648,7 +648,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 	// Declares both user types as provisionable; at runtime ResourceSyncers registers only the active provisioning target.
 	return []connectorbuilder.ResourceSyncerV2{
 		&provisionableIAMUserType{iamUserResourceType: iamUserBuilder(nil, nil, nil, true)},
-		iamRoleBuilder(nil, nil, true, true, nil),
+		iamRoleBuilder(nil, nil, true, true),
 		iamGroupBuilder(nil, nil, true),
 		iamPolicyBuilder(nil, nil, false),
 		inlinePolicyBuilder(nil, nil, nil, nil),

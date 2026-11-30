@@ -250,18 +250,14 @@ func (o *roleResourceType) Grants(
 	return grants, nil, nil
 }
 
-func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool, skips *syncSkips) *roleResourceType {
-	// A nil tracker gets its own; the connector passes one shared with the IAM user builder.
-	if skips == nil {
-		skips = &syncSkips{}
-	}
+func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool) *roleResourceType {
 	return &roleResourceType{
 		resourceType:        resourceTypeRole,
 		iamClient:           iamClient,
 		awsClientFactory:    awsClientFactory,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
 		syncResourceTags:    syncResourceTags,
-		skips:               skips,
+		skips:               &syncSkips{},
 	}
 }
 

@@ -25,7 +25,7 @@ type principalRef struct {
 	id           string
 }
 
-// classifyTrustPrincipals maps the AWS principals of a trust policy to
+// classifyTrustPrincipals maps the AWS principals that can use sts:AssumeRole to
 // principal refs. Role and user ARNs in any account give a ref.
 // Every other principal is counted by reason. A ref appears once.
 func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
@@ -34,7 +34,7 @@ func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
 		skips skipCounts
 		seen  = map[string]bool{}
 	)
-	for _, p := range tp.aws {
+	for _, p := range tp.assumeRoleAWS {
 		p = strings.TrimSpace(p)
 		switch {
 		case p == "":
