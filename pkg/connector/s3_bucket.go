@@ -243,7 +243,7 @@ type bucketPolicyResult struct {
 //   - AccessDenied: an explicit deny in the bucket policy, an SCP or a VPC
 //     endpoint policy can block s3:GetBucketPolicy even for an administrator.
 //     A role missing s3:GetBucketPolicy altogether also lands here, for every
-//     bucket; bucketResources logs once when a whole page is unavailable.
+//     bucket; bucketResources logs once for each page that is entirely unavailable.
 //   - MethodNotAllowed: S3's answer when the caller is not in the owner account.
 //   - NoSuchBucket: deleted since it was listed; it is left out of the page.
 //
