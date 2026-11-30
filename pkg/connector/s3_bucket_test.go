@@ -682,3 +682,26 @@ func TestS3ProviderRejectsUnparseableCallerARN(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "baton-aws:")
 }
+
+// Member pages need the caller's partition too, so an STS failure fails them
+// instead of producing IDs from a guessed partition.
+func TestS3MemberAccountFailsWhenCallerIdentityFails(t *testing.T) {
+	fake := &fakeS3{listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}}}
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, idErr: errors.New("baton-aws: sts.GetCallerIdentity failed: boom")}, "us-east-1")
+
+	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
+	resources, _, err := listS3Buckets(t, b, member, "")
+	require.Error(t, err)
+	require.Nil(t, resources)
+	require.Empty(t, fake.listInputs, "no bucket is listed without a known partition")
+}
+
+func TestS3ProviderRejectsCallerARNWithoutPartition(t *testing.T) {
+	connector := &AWS{_callerIdentity: &sts.GetCallerIdentityOutput{
+		Account: awsSdk.String(testCallingAccountID),
+		Arn:     awsSdk.String("arn::sts::" + testCallingAccountID + ":assumed-role/c1/session"),
+	}}
+	_, _, err := newAWSS3ClientProvider(connector, nil).callingIdentity(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no partition")
+}
