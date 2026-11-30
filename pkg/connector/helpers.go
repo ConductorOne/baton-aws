@@ -443,11 +443,11 @@ var awsNotFoundErrorCodes = map[string]struct{}{
 // It reads only the code, never the message, so it is safe on a response-less
 // *smithyhttp.ResponseError whose Error() panics.
 func hasAWSErrorCode(err error, errorCodes map[string]struct{}) bool {
-	var apiErr smithy.APIError
-	if !errors.As(err, &apiErr) {
+	code := awsErrorCode(err)
+	if code == "" {
 		return false
 	}
-	_, ok := errorCodes[apiErr.ErrorCode()]
+	_, ok := errorCodes[code]
 	return ok
 }
 
@@ -598,8 +598,8 @@ const errCodeRegionDisabled = "RegionDisabledException"
 //
 //   - AccessDenied: the role is absent, does not trust the caller, or the caller's own
 //     policy does not allow assuming it. STS does not distinguish these, so a mistyped
-//     role name also lands here; List flags it when no account on a page accepts the
-//     role and at least one refuses it.
+//     role name also lands here; List warns when no account on a page accepts the
+//     role and at least one refuses it, sampled on its own counter.
 //   - RegionDisabledException: STS is not activated for that account in this region.
 //
 // Anything else — throttling (after the SDK's own retries), 5xx, network errors, context

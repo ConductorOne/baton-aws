@@ -467,5 +467,28 @@ func TestBuildAccountPageSamplesSkipWarnings(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Len(t, logs("warn"), 1)
-	require.Equal(t, int64(3), builder.pagesWithSkips.Load())
+	require.Equal(t, int64(3), builder.pagesNoneAccepted.Load())
+	require.Equal(t, int64(0), builder.pagesWithSkips.Load())
+}
+
+// TestBuildAccountPageLogsNoneAcceptedAfterOtherSkips pins that the warning pointing at a
+// misconfigured role is not swallowed by sampling when an earlier page logged an ordinary
+// refusal: the two warnings are sampled on separate counters.
+func TestBuildAccountPageLogsNoneAcceptedAfterOtherSkips(t *testing.T) {
+	const selfID, ok, refused = "111111111111", "222222222222", "333333333333"
+	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(selfID)}
+	ctx, logs := logCapture(t)
+	builder := &accountIAMResourceType{awsClientFactory: newTestFactory(t, &perAccountSTSClient{errs: map[string]error{refused: realSTSAccessDenied()}})}
+
+	_, _, err := builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(ok), activeAccount(refused)})
+	require.NoError(t, err)
+	_, _, err = builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(refused)})
+	require.NoError(t, err)
+
+	warns := logs("warn")
+	require.Len(t, warns, 2)
+	noneAssumedMsg := "no member account on this page accepted the configured cross-account role"
+	require.NotContains(t, warns[0]["msg"], noneAssumedMsg)
+	require.Contains(t, warns[1]["msg"], noneAssumedMsg)
+	require.InDelta(t, 1, warns[1]["total_occurrences"], 0)
 }

@@ -27,12 +27,15 @@ type accountIAMResourceType struct {
 	aws              *AWS
 	syncSecrets      bool
 
-	// pagesWithSkips counts the pages in the current sync that skipped at least one
-	// account, to sample the per-page skip warning (see logSkippedAccounts). It is reset on
-	// the first page of each sync, so every sync logs its own first skip page even in a
-	// long-running process. In Lambda mode each page is a separate process and every page
-	// starts from zero.
-	pagesWithSkips atomic.Int64
+	// pagesWithSkips and pagesNoneAccepted count the pages in the current sync that
+	// skipped at least one account, to sample the per-page skip warnings (see
+	// logSkippedAccounts). pagesNoneAccepted counts only the pages where no account
+	// accepted the role, so the first of those is logged even after other skip pages. Both
+	// are reset on the first page of each sync. The sampling is best-effort: it assumes one
+	// sync per connector instance at a time, and a process that serves pages without
+	// seeing a sync's first page (such as a reused Lambda instance) keeps counting.
+	pagesWithSkips    atomic.Int64
+	pagesNoneAccepted atomic.Int64
 }
 
 func (o *accountIAMResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -49,6 +52,7 @@ func (o *accountIAMResourceType) List(ctx context.Context, _ *v2.ResourceId, opt
 	if bag.Current() == nil {
 		// First page of a sync (a resumed sync carries a token): restart the sampling.
 		o.pagesWithSkips.Store(0)
+		o.pagesNoneAccepted.Store(0)
 		bag.Push(pagination.PageState{
 			ResourceTypeID: resourceTypeAccountIam.Id,
 		})
@@ -151,12 +155,19 @@ func (o *accountIAMResourceType) buildAccountPage(
 // account so support can see which accounts lost their IAM sync. It is sampled per sync
 // (1st, 10th and 100th skip page, then every 1000th), because a large organization can
 // produce one such page per 20 accounts on every sync; total_occurrences carries the scale.
-// Every skip is also logged at Debug, per account, by classifyAssumeRoleSkip.
+// Pages where no account accepted the role are sampled on their own counter, so that
+// warning, the one that points at a misconfigured role, is not lost behind earlier pages
+// with ordinary refusals. Every skip is also logged at Debug, per account, by
+// classifyAssumeRoleSkip.
 func (o *accountIAMResourceType) logSkippedAccounts(ctx context.Context, tally *assumeRoleProbeTally) {
 	if len(tally.refused) == 0 && len(tally.regionDisabled) == 0 {
 		return
 	}
-	count := o.pagesWithSkips.Add(1)
+	counter := &o.pagesWithSkips
+	if tally.noneAssumed() {
+		counter = &o.pagesNoneAccepted
+	}
+	count := counter.Add(1)
 	if !shouldLogSampled(count) {
 		return
 	}
@@ -191,7 +202,8 @@ func (o *accountIAMResourceType) Grants(ctx context.Context, resource *v2.Resour
 	return nil, nil, nil
 }
 
-// assumeRoleProbeOutcome reports what parseAssumeRole did for one account.
+// assumeRoleProbeOutcome reports what parseAssumeRole did for one account. It is only
+// meaningful when parseAssumeRole returns a nil error; callers must check the error first.
 type assumeRoleProbeOutcome int
 
 const (
@@ -246,7 +258,8 @@ func isInactiveAccountStatus(status types.AccountStatus) bool {
 // and, if so, declares the IAM child resource types to crawl there.
 //
 // An account is skipped (no child types, so it contributes no IAM users, roles, groups or
-// policies) only when STS gives a definitive per-account refusal — see
+// policies) without a probe when it is the calling account or is suspended or closing.
+// After a probe, it is skipped only when STS gives a definitive per-account refusal — see
 // isSkippableAssumeRoleError. Every other failure is returned and fails the page: an
 // account with no IAM children reads downstream as every principal in it having lost
 // their access, so a throttle or outage must not be allowed to produce one on a green sync.
