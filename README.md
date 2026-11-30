@@ -41,6 +41,7 @@ baton resources
 - Groups
 - Users
 - Roles
+- Service principals and identity providers (SAML and OIDC) that role trust policies name. Both types are opt-in and need no extra IAM permission. A grant exists only when the sts action fits the principal kind.
 
 Set the `--global-aws-sso-enabled` and `--global-aws-orgs-enabled` flags to pull information about the following AWS IAM Identity Center resources:
 - SSO Groups
