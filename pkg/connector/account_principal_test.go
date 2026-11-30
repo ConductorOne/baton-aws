@@ -334,3 +334,60 @@ func userTraitOf(t *testing.T, r *v2.Resource) *v2.UserTrait {
 	require.NoError(t, err)
 	return ut
 }
+
+// In Organizations mode without cross-account IAM the plan reads ListAccounts
+// for names only. The name must be the same on every page and must not depend
+// on the session cache, which the test leaves empty (nil store).
+func TestScanAccountPrincipalsOrgsModeNamesOnEveryPage(t *testing.T) {
+	d1 := rootDoc(t, "sts:AssumeRole", testRoleAcct)
+	d2 := rootDoc(t, "sts:AssumeRole", rootARN(testRoleAcct), rootARN(testPeerAcct))
+	d3 := rootDoc(t, "sts:AssumeRole", testRoleAcct)
+	own := &fakeListRoles{pages: map[string]iam.ListRolesOutput{
+		"":   rolesPage("m1", d1),
+		"m1": rolesPage("m2", d2),
+		"m2": rolesPage("", d3),
+	}}
+	clients := map[string]*fakeListRoles{testRoleAcct: own}
+	org := map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}
+	pages := accountScan(t, false, true, testRoleAcct, org, clients)
+	require.Len(t, pages, 3)
+
+	for i, p := range pages {
+		for _, ap := range p.result.accountPrincipals {
+			if ap.accountID == testRoleAcct {
+				assert.Equal(t, "main", ap.name, "page %d: the own account name is known", i)
+				assert.Equal(t, "main (root)", accountPrincipalDisplayName(ap.name, ap.accountID, ap.synced), "page %d", i)
+				assert.Equal(t, resourceTypeAccount, ap.parentType)
+			}
+			if ap.accountID == testPeerAcct {
+				assert.Equal(t, "prod (external)", accountPrincipalDisplayName(ap.name, ap.accountID, ap.synced), "page %d", i)
+			}
+		}
+	}
+	m, total := principalsByID(pages)
+	require.Len(t, m, 2)
+	assert.Equal(t, 4, total, "the own account is named on every page")
+
+	// A second sync gives the same names.
+	again := accountScan(t, false, true, testRoleAcct, org, clients)
+	m2, _ := principalsByID(again)
+	assert.Equal(t, m[rootARN(testRoleAcct)].name, m2[rootARN(testRoleAcct)].name)
+}
+
+// With account principals off, Organizations mode without cross-account IAM
+// does not call ListAccounts in the trust scan, as before.
+func TestScanOrgsModeNoListAccountsWhenAccountPrincipalsOff(t *testing.T) {
+	clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", testRoleAcct))}
+	h := newScanHarness(testRoleAcct, false, true, nil, clients)
+	counter := &countingOrgs{}
+	h.src.orgs = counter
+	h.drive(t, "s1")
+	assert.Zero(t, counter.calls)
+}
+
+type countingOrgs struct{ calls int }
+
+func (c *countingOrgs) ListAccounts(context.Context, *awsOrgs.ListAccountsInput, ...func(*awsOrgs.Options)) (*awsOrgs.ListAccountsOutput, error) {
+	c.calls++
+	return &awsOrgs.ListAccountsOutput{}, nil
+}

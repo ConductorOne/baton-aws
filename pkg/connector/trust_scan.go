@@ -247,23 +247,15 @@ func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore,
 	case s.crossAccount:
 		plan.parentType = resourceTypeAccountIam
 		seen := map[string]bool{plan.ownID: true}
-		paginator := awsOrgs.NewListAccountsPaginator(s.orgs, &awsOrgs.ListAccountsInput{})
-		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(ctx)
-			if err != nil {
-				return nil, wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
+		err := s.listAccountNames(ctx, plan, func(id string) {
+			if seen[id] {
+				return
 			}
-			for _, account := range page.Accounts {
-				id := awsSdk.ToString(account.Id)
-				if name := awsSdk.ToString(account.Name); id != "" && name != "" {
-					plan.names[id] = name
-				}
-				if id == "" || seen[id] {
-					continue
-				}
-				seen[id] = true
-				plan.others = append(plan.others, id)
-			}
+			seen[id] = true
+			plan.others = append(plan.others, id)
+		})
+		if err != nil {
+			return nil, err
 		}
 		sort.Strings(plan.others)
 		rememberOrgAccountNames(ctx, ss, plan.names)
@@ -271,10 +263,42 @@ func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore,
 		// Organizations and Identity Center without cross-account IAM: only the
 		// account of the caller has roles, and it has an account resource.
 		plan.parentType = resourceTypeAccount
+		if s.needOwnAccount {
+			// Account principals need the same name on every page. The account
+			// type already lists accounts in this mode (organizations:ListAccounts),
+			// so this adds no permission. Without it the name would depend on the
+			// order in which other syncers fill the session cache.
+			if err := s.listAccountNames(ctx, plan, nil); err != nil {
+				return nil, err
+			}
+			rememberOrgAccountNames(ctx, ss, plan.names)
+		}
 	}
 	s.syncID = syncID
 	s.plan = plan
 	return plan, nil
+}
+
+// listAccountNames reads ListAccounts into plan.names. It calls onAccount, when
+// not nil, with the ID of each account.
+func (s *trustScanSource) listAccountNames(ctx context.Context, plan *trustScanPlan, onAccount func(id string)) error {
+	paginator := awsOrgs.NewListAccountsPaginator(s.orgs, &awsOrgs.ListAccountsInput{})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
+		}
+		for _, account := range page.Accounts {
+			id := awsSdk.ToString(account.Id)
+			if name := awsSdk.ToString(account.Name); id != "" && name != "" {
+				plan.names[id] = name
+			}
+			if id != "" && onAccount != nil {
+				onAccount(id)
+			}
+		}
+	}
+	return nil
 }
 
 // next returns the account after current: the first other account when current
