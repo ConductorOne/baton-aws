@@ -276,3 +276,19 @@ func TestTrustScanSameServiceInTwoAccounts(t *testing.T) {
 	}
 	assert.Len(t, serviceIDs(pages), 1)
 }
+
+func TestTrustScanParseErrorFailsThePage(t *testing.T) {
+	good := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	roles := onePage(good, "not json")
+	page := roles.pages[""]
+	page.Roles[1].Arn = awsSdk.String("arn:aws:iam::111111111111:role/bad")
+	roles.pages[""] = page
+	h := newScanHarness("111111111111", true, false, nil, map[string]*fakeListRoles{"111111111111": roles})
+	res, next, err := h.src.page(context.Background(), "sync", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "arn:aws:iam::111111111111:role/bad")
+	assert.Contains(t, err.Error(), "in account 111111111111")
+	assert.Empty(t, next)
+	assert.Empty(t, res.services)
+	assert.Empty(t, res.providers)
+}

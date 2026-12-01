@@ -18,14 +18,16 @@ const (
 )
 
 // serviceRef is a service principal that a trust policy names. id is the
-// resource ID. name is the service name as written in the policy.
+// resource ID. name is the lower-case service name, the same text as the ID
+// suffix.
 type serviceRef struct {
 	id   string
 	name string
 }
 
 // providerRef is an identity provider that a trust policy names. id is the
-// resource ID. arn is empty for a bare provider name. accountID is the account
+// resource ID. name is lower case for a bare provider name and as written in the
+// ARN for an ARN provider. arn is empty for a bare provider name. accountID is the account
 // of the provider ARN, and it is empty for a bare name.
 type providerRef struct {
 	id        string
@@ -38,8 +40,8 @@ type providerRef struct {
 // servicePrincipalID returns the resource ID of a service principal. The scan
 // and the grants both use it, so a grant principal ID always equals the ID of
 // the emitted resource. AWS service names are not case sensitive in practice,
-// so the ID uses the lower-case name. The resource keeps the first spelling
-// that the scan sees as its display name.
+// so the ID and the display name both use the lower-case name. They do not
+// depend on the page order.
 func servicePrincipalID(name string) (string, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" || strings.Contains(name, "*") {
@@ -62,7 +64,7 @@ func identityProviderID(value string) (providerRef, bool) {
 		return providerRef{
 			id:   bareProviderIDPrefix + strings.ToLower(value),
 			kind: providerKindOIDC,
-			name: value,
+			name: strings.ToLower(value),
 		}, true
 	}
 	parsed, err := arn.Parse(value)
@@ -114,7 +116,7 @@ func classifyServiceAndProviders(tp trustPrincipals) ([]serviceRef, []providerRe
 			continue
 		}
 		seen[id] = true
-		services = append(services, serviceRef{id: id, name: strings.TrimSpace(s)})
+		services = append(services, serviceRef{id: id, name: strings.ToLower(strings.TrimSpace(s))})
 	}
 	addProviders := func(values []string, want string) {
 		for _, v := range values {

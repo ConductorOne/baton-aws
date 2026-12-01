@@ -61,8 +61,8 @@ func newTrustAccumulator() *trustAccumulator {
 	}
 }
 
-// add reads one trust policy document. The first spelling of a service name
-// stays as its display name.
+// add reads one trust policy document. A service name and a bare provider name
+// are lower case, so the display name does not depend on the page order.
 func (a *trustAccumulator) add(doc string) error {
 	tp, err := extractTrustPrincipalsByKind(doc)
 	if err != nil {
@@ -103,17 +103,17 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 
 // scanTrust is the pure part of the scan. It reads the trust policies of the
 // scanned accounts and returns each distinct service and identity provider
-// once. A document that cannot be parsed is passed to onError and skipped.
-func scanTrust(accounts []scannedAccount, parents accountParents, onError func(accountID string, err error)) scanResult {
+// once. A document that cannot be parsed fails the scan, as it fails a page.
+func scanTrust(accounts []scannedAccount, parents accountParents) (scanResult, error) {
 	acc := newTrustAccumulator()
 	for _, account := range accounts {
 		for _, doc := range account.trustDoc {
-			if err := acc.add(doc); err != nil && onError != nil {
-				onError(account.id, err)
+			if err := acc.add(doc); err != nil {
+				return scanResult{}, fmt.Errorf("baton-aws: failed to parse trust policy in account %s: %w", account.id, err)
 			}
 		}
 	}
-	return acc.result(parents)
+	return acc.result(parents), nil
 }
 
 // trustScanSource reads the trust policies of the accounts that the role List
@@ -127,7 +127,9 @@ func scanTrust(accounts []scannedAccount, parents accountParents, onError func(a
 //     an account_iam parent, role.go List).
 //
 // An account that GetIAMClient cannot reach is skipped, as account_iam skips it.
-// A ListRoles failure fails the page, as it fails the role List.
+// A ListRoles failure fails the page, as it fails the role List. A trust policy
+// that cannot be parsed fails the page too, so the sync fails and C1 keeps the
+// previous data.
 type trustScanSource struct {
 	crossAccount bool
 	orgsEnabled  bool
@@ -328,18 +330,14 @@ func (s *trustScanSource) page(ctx context.Context, syncID, pageToken string) (s
 		return scanResult{}, "", wrapAWSError(fmt.Errorf("baton-aws: iam.ListRoles failed for trust scan: %w", err))
 	}
 
-	l := ctxzap.Extract(ctx)
 	acc := newTrustAccumulator()
 	for _, role := range resp.Roles {
 		if role.AssumeRolePolicyDocument == nil {
 			continue
 		}
 		if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument)); err != nil {
-			l.Warn("baton-aws: failed to parse trust policy, skipping it in the trust scan",
-				zap.String("account_id", account),
-				zap.String("role_arn", awsSdk.ToString(role.Arn)),
-				zap.Error(err),
-			)
+			return scanResult{}, "", fmt.Errorf("baton-aws: failed to parse trust policy of role %s in account %s: %w",
+				awsSdk.ToString(role.Arn), account, err)
 		}
 	}
 
