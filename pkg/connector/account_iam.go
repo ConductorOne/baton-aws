@@ -29,13 +29,17 @@ type accountIAMResourceType struct {
 
 	// pagesWithSkips and pagesNoneAccepted count the pages in the current sync that
 	// skipped at least one account, to sample the per-page skip warnings (see
-	// logSkippedAccounts). pagesNoneAccepted counts only the pages where no account
-	// accepted the role, so the first of those is logged even after other skip pages. Both
-	// are reset on the first page of each sync. The sampling is best-effort: it assumes one
-	// sync per connector instance at a time, and a process that serves pages without
-	// seeing a sync's first page (such as a reused Lambda instance) keeps counting.
+	// logSkippedAccounts). pagesNoneAccepted counts only the pages that carry the
+	// role-misconfiguration hint, so the first of those is logged even after other skip
+	// pages. accountsAssumed counts the member accounts that accepted the role so far in
+	// the sync: the role name is a single config value, so once any account accepts it the
+	// hint no longer applies. All three are reset on the first page of each sync. This is
+	// best-effort: it assumes one sync per connector instance at a time, and a process that
+	// serves pages without seeing a sync's first page (such as a reused Lambda instance)
+	// keeps counting from an earlier sync.
 	pagesWithSkips    atomic.Int64
 	pagesNoneAccepted atomic.Int64
+	accountsAssumed   atomic.Int64
 }
 
 func (o *accountIAMResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -53,6 +57,7 @@ func (o *accountIAMResourceType) List(ctx context.Context, _ *v2.ResourceId, opt
 		// First page of a sync (a resumed sync carries a token): restart the sampling.
 		o.pagesWithSkips.Store(0)
 		o.pagesNoneAccepted.Store(0)
+		o.accountsAssumed.Store(0)
 		bag.Push(pagination.PageState{
 			ResourceTypeID: resourceTypeAccountIam.Id,
 		})
@@ -147,6 +152,7 @@ func (o *accountIAMResourceType) buildAccountPage(
 		rv = append(rv, userResource)
 	}
 
+	o.accountsAssumed.Add(int64(tally.assumed))
 	o.logSkippedAccounts(ctx, &tally)
 	return rv, pageNames, nil
 }
@@ -155,16 +161,17 @@ func (o *accountIAMResourceType) buildAccountPage(
 // account so support can see which accounts lost their IAM sync. It is sampled per sync
 // (1st, 10th and 100th skip page, then every 1000th), because a large organization can
 // produce one such page per 20 accounts on every sync; total_occurrences carries the scale.
-// Pages where no account accepted the role are sampled on their own counter, so that
-// warning, the one that points at a misconfigured role, is not lost behind earlier pages
-// with ordinary refusals. Every skip is also logged at Debug, per account, by
-// classifyAssumeRoleSkip.
+// A page that refused accounts while no account in the sync has accepted the role yet
+// gets the role-misconfiguration hint instead, sampled on its own counter so it is not
+// lost behind earlier pages with ordinary refusals. Every skip is also logged at Debug, per
+// account, by classifyAssumeRoleSkip.
 func (o *accountIAMResourceType) logSkippedAccounts(ctx context.Context, tally *assumeRoleProbeTally) {
 	if len(tally.refused) == 0 && len(tally.regionDisabled) == 0 {
 		return
 	}
+	noneAccepted := tally.noneAssumed() && o.accountsAssumed.Load() == 0
 	counter := &o.pagesWithSkips
-	if tally.noneAssumed() {
+	if noneAccepted {
 		counter = &o.pagesNoneAccepted
 	}
 	count := counter.Add(1)
@@ -174,13 +181,14 @@ func (o *accountIAMResourceType) logSkippedAccounts(ctx context.Context, tally *
 
 	msg := "baton-aws: skipping IAM sync for member accounts that refused the configured cross-account role " +
 		"or have STS disabled in this region; their IAM users, roles, groups and policies are not synced"
-	if tally.noneAssumed() {
+	if noneAccepted {
 		// STS answers AccessDenied identically for a role that is absent, one that does not
 		// trust the caller, and one whose name is simply wrong, so a single refusal cannot
-		// be told apart from a correct one. No account on the page accepting the role is the
-		// strongest signal available that the cause is configuration. It is not proof: a
-		// short page may hold a single account an SCP or trust policy legitimately refuses.
-		msg = "baton-aws: no member account on this page accepted the configured cross-account role; " +
+		// be told apart from a correct one. No account in the sync accepting the role so far
+		// is the strongest signal available that the cause is configuration; one acceptance
+		// proves the name is right. It is not proof either way: the first page may hold a
+		// single account an SCP or trust policy legitimately refuses.
+		msg = "baton-aws: no member account in this sync has accepted the configured cross-account role so far; " +
 			"the refused accounts' IAM users, roles, groups and policies are not synced. This may mean " +
 			"iam-assume-role-name is wrong or the connector's sts:AssumeRole policy does not cover that role"
 	}

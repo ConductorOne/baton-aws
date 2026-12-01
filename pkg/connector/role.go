@@ -64,7 +64,7 @@ func (o *roleResourceType) List(ctx context.Context, parentId *v2.ResourceId, op
 	if parentId != nil {
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, parentId.Resource)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	}
 
@@ -161,7 +161,7 @@ func (o *roleResourceType) Grants(
 		var err error
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, resource.ParentResourceId.Resource)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	}
 	if iamClient == nil {
