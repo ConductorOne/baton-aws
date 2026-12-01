@@ -105,8 +105,10 @@ func (f *AWSClientFactory) getConfig(ctx context.Context, accountId string) (aws
 	// stscreds providers are lazy — constructing one issues no API call. Retrieve once so
 	// this still reports whether the role is assumable at all. Callers classify the error:
 	// accountIAMResourceType.parseAssumeRole skips an account only on a definitive refusal
-	// (see isSkippableAssumeRoleError) and fails the sync on anything else. The caller owns
-	// the user-facing log line, so this one stays at Debug to avoid a duplicate per account.
+	// (see isSkippableAssumeRoleError) and fails the sync on anything else, and every
+	// GetIAMClient caller passes it through wrapAWSError so a throttled AssumeRole carries
+	// codes.Unavailable and the SDK retries it. The caller owns the user-facing log line, so
+	// this one stays at Debug to avoid a duplicate per account.
 	if _, err := creds.Retrieve(ctx); err != nil {
 		l.Debug("baton-aws: failed to assume role", zap.Error(err), zap.String("role_arn", roleArn))
 		// %w keeps the STS error chain intact for isSkippableAssumeRoleError and the other

@@ -23,6 +23,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -347,7 +348,7 @@ func TestShouldLogSampled(t *testing.T) {
 func TestBuildAccountPage(t *testing.T) {
 	const selfID, a, b, c = "111111111111", "222222222222", "333333333333", "444444444444"
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(selfID)}
-	noneAssumedMsg := "no member account on this page accepted the configured cross-account role"
+	noneAssumedMsg := "no member account in this sync has accepted the configured cross-account role"
 
 	for _, tc := range []struct {
 		name               string
@@ -473,22 +474,94 @@ func TestBuildAccountPageSamplesSkipWarnings(t *testing.T) {
 
 // TestBuildAccountPageLogsNoneAcceptedAfterOtherSkips pins that the warning pointing at a
 // misconfigured role is not swallowed by sampling when an earlier page logged an ordinary
-// refusal: the two warnings are sampled on separate counters.
+// skip warning: the two warnings are sampled on separate counters.
 func TestBuildAccountPageLogsNoneAcceptedAfterOtherSkips(t *testing.T) {
-	const selfID, ok, refused = "111111111111", "222222222222", "333333333333"
+	const selfID, disabled, refused = "111111111111", "222222222222", "333333333333"
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(selfID)}
 	ctx, logs := logCapture(t)
-	builder := &accountIAMResourceType{awsClientFactory: newTestFactory(t, &perAccountSTSClient{errs: map[string]error{refused: realSTSAccessDenied()}})}
+	builder := &accountIAMResourceType{awsClientFactory: newTestFactory(t, &perAccountSTSClient{errs: map[string]error{
+		disabled: realSTSRegionDisabled(),
+		refused:  realSTSAccessDenied(),
+	}})}
 
-	_, _, err := builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(ok), activeAccount(refused)})
+	_, _, err := builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(disabled)})
 	require.NoError(t, err)
 	_, _, err = builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(refused)})
 	require.NoError(t, err)
 
 	warns := logs("warn")
 	require.Len(t, warns, 2)
-	noneAssumedMsg := "no member account on this page accepted the configured cross-account role"
+	noneAssumedMsg := "no member account in this sync has accepted the configured cross-account role"
 	require.NotContains(t, warns[0]["msg"], noneAssumedMsg)
 	require.Contains(t, warns[1]["msg"], noneAssumedMsg)
 	require.InDelta(t, 1, warns[1]["total_occurrences"], 0)
+}
+
+// TestBuildAccountPageNoRoleHintAfterAnyAccountAssumed pins that once any account in the
+// sync accepted the role, a later page where every account refused it (such as a short
+// final page holding one SCP-refused account) does not claim the role name may be wrong:
+// the role name is a single config value, and one acceptance proves it is right.
+func TestBuildAccountPageNoRoleHintAfterAnyAccountAssumed(t *testing.T) {
+	const selfID, ok, refused = "111111111111", "222222222222", "333333333333"
+	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(selfID)}
+	ctx, logs := logCapture(t)
+	builder := &accountIAMResourceType{awsClientFactory: newTestFactory(t, &perAccountSTSClient{errs: map[string]error{refused: realSTSAccessDenied()}})}
+
+	_, _, err := builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(ok)})
+	require.NoError(t, err)
+	_, _, err = builder.buildAccountPage(ctx, identity, []types.Account{activeAccount(refused)})
+	require.NoError(t, err)
+
+	warns := logs("warn")
+	require.Len(t, warns, 1)
+	require.NotContains(t, warns[0]["msg"], "no member account in this sync has accepted the configured cross-account role")
+	require.Equal(t, int64(0), builder.pagesNoneAccepted.Load())
+	require.Equal(t, int64(1), builder.accountsAssumed.Load())
+}
+
+// TestMemberAccountListThrottledAssumeRoleIsRetryable pins that a throttled AssumeRole
+// while building a member account's IAM client in the child crawl carries
+// codes.Unavailable, which the SDK retries, the same as during the account probe. Without
+// a status code it would surface as Unknown and fail the sync on the first throttle.
+func TestMemberAccountListThrottledAssumeRoleIsRetryable(t *testing.T) {
+	const memberID = "222222222222"
+	throttled := stsAPIError(http.StatusBadRequest, &smithy.GenericAPIError{Code: "Throttling", Message: "Rate exceeded"})
+	parent := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: memberID}
+	member := &v2.Resource{Id: &v2.ResourceId{ResourceType: "x", Resource: "x"}, ParentResourceId: parent}
+
+	type lister func(ctx context.Context, f *AWSClientFactory) error
+	cases := map[string]lister{
+		"iam_user.List": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&iamUserResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"iam_user.Grants": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&iamUserResourceType{awsClientFactory: f}).Grants(ctx, member, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"role.List": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&roleResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"iam_group.List": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&iamGroupResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"iam_policy.List": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&iamPolicyResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"secrets.List": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&secretResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+	}
+	for name, list := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newTestFactory(t, &perAccountSTSClient{errs: map[string]error{memberID: throttled}})
+			err := list(context.Background(), f)
+			require.Error(t, err)
+			require.Equal(t, codes.Unavailable, status.Code(err), err.Error())
+		})
+	}
 }
