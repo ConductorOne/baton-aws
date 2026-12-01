@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -159,55 +158,36 @@ func extractRequestID(md *middleware.Metadata) proto.Message {
 	return nil
 }
 
-// extractTrustPrincipals parses a raw (URL-encoded) IAM trust policy document
-// and extracts all AWS principals from statements that:
-// Have Effect == "Allow"
-// Include the action "sts:AssumeRole".
-func extractTrustPrincipals(policyDocument string) ([]string, error) {
-	decodedPolicy, err := awspolicy.DecodePolicyDocument(policyDocument)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode trust policy: %w", err)
-	}
-
-	var policy TrustPolicy
-	if err := json.Unmarshal([]byte(decodedPolicy), &policy); err != nil {
-		return nil, fmt.Errorf("failed to parse trust policy JSON: %w", err)
-	}
-
-	awsPrincipals := make([]string, 0)
-	for _, statements := range policy.Statement {
-		if statements.Effect != "Allow" {
-			continue
-		}
-
-		if !slices.Contains(statements.Action, "sts:AssumeRole") {
-			continue
-		}
-
-		// Add AWS principals, filtering out empty strings
-		for _, principal := range statements.Principal.AWS {
-			if principal != "" {
-				awsPrincipals = append(awsPrincipals, principal)
-			}
-		}
-	}
-
-	return awsPrincipals, nil
-}
-
 // trustPrincipals holds the principals that a role's trust policy allows to
-// assume it, split by principal kind. It is used to classify the role's NHI
-// type detail at sync time.
+// assume it, split by principal kind.
+//
+// The aws, service and federated fields use the broad rule (hasAssumeRoleAction):
+// a statement counts when it has any of the three assume-role actions. The NHI
+// classifier uses them.
+//
+// The other fields pair the principal kind with the action that kind needs, so
+// a grant is never made for a principal that cannot use it. The grant path uses
+// assumeRoleAWS. The Service and Federated fields are ready for a later PR.
 type trustPrincipals struct {
 	aws       []string
 	service   []string
 	federated []string
+
+	// assumeRoleAWS and assumeRoleService come from statements with an action
+	// that matches sts:AssumeRole.
+	assumeRoleAWS     []string
+	assumeRoleService []string
+	// samlFederated comes from statements with an action that matches
+	// sts:AssumeRoleWithSAML. webIdentityFederated comes from statements with an
+	// action that matches sts:AssumeRoleWithWebIdentity.
+	samlFederated        []string
+	webIdentityFederated []string
 }
 
 // extractTrustPrincipalsByKind parses a raw (URL-encoded) IAM trust policy and
-// returns the AWS, Service, and Federated principals from Allow statements that
-// grant an sts:AssumeRole* action (AssumeRole, AssumeRoleWithWebIdentity,
-// AssumeRoleWithSAML).
+// returns the principals of Allow statements by kind and by action pairing (see
+// trustPrincipals). It is the single trust policy parser; the grant path and
+// the NHI classifier both use it.
 func extractTrustPrincipalsByKind(policyDocument string) (trustPrincipals, error) {
 	var tp trustPrincipals
 
@@ -225,30 +205,92 @@ func extractTrustPrincipalsByKind(policyDocument string) (trustPrincipals, error
 		if statement.Effect != "Allow" {
 			continue
 		}
-		if !hasAssumeRoleAction(statement.Action) {
-			continue
+		if hasAssumeRoleAction(statement.Action) {
+			tp.aws = append(tp.aws, statement.Principal.AWS...)
+			tp.service = append(tp.service, statement.Principal.Service...)
+			tp.federated = append(tp.federated, statement.Principal.Federated...)
 		}
-		tp.aws = append(tp.aws, statement.Principal.AWS...)
-		tp.service = append(tp.service, statement.Principal.Service...)
-		tp.federated = append(tp.federated, statement.Principal.Federated...)
+		if actionMatches(statement.Action, stsAssumeRole) {
+			tp.assumeRoleAWS = append(tp.assumeRoleAWS, statement.Principal.AWS...)
+			tp.assumeRoleService = append(tp.assumeRoleService, statement.Principal.Service...)
+		}
+		if actionMatches(statement.Action, stsAssumeRoleWithSAML) {
+			tp.samlFederated = append(tp.samlFederated, statement.Principal.Federated...)
+		}
+		if actionMatches(statement.Action, stsAssumeRoleWithWebIdentity) {
+			tp.webIdentityFederated = append(tp.webIdentityFederated, statement.Principal.Federated...)
+		}
 	}
 
 	return tp, nil
 }
 
-// hasAssumeRoleAction reports whether any action in the list is an sts:AssumeRole*
-// variant (AssumeRole, AssumeRoleWithWebIdentity, AssumeRoleWithSAML).
-// Intentionally broader than the grant-emission path in extractTrustPrincipals,
-// which requires an exact "sts:AssumeRole" match: NHI classification should
-// capture all trust relationships regardless of the assume-role mechanism, while
-// grants are only emitted for direct role assumption.
+// The STS actions that let a principal assume a role. They are in lower case
+// because IAM action matching ignores case.
+const (
+	stsAssumeRole                = "sts:assumerole"
+	stsAssumeRoleWithSAML        = "sts:assumerolewithsaml"
+	stsAssumeRoleWithWebIdentity = "sts:assumerolewithwebidentity"
+)
+
+var stsAssumeActions = []string{
+	stsAssumeRole,
+	stsAssumeRoleWithSAML,
+	stsAssumeRoleWithWebIdentity,
+}
+
+// hasAssumeRoleAction reports whether any action in the list allows one of the
+// sts:AssumeRole* APIs. It is the broad rule that the NHI classifier uses. The
+// grant path pairs the action with the principal kind (see trustPrincipals).
 func hasAssumeRoleAction(actions Action) bool {
-	for _, a := range actions {
-		if strings.HasPrefix(a, "sts:AssumeRole") {
+	for _, api := range stsAssumeActions {
+		if actionMatches(actions, api) {
 			return true
 		}
 	}
 	return false
+}
+
+// actionMatches reports whether any action in the list allows the STS API api,
+// which must be in lower case. An action matches when, ignoring case, it is an
+// IAM glob pattern ("*" and "?") that matches api. So "*", "sts:*",
+// "sts:AssumeRole*" and "STS:ASSUMEROLE" all match sts:assumerole.
+func actionMatches(actions Action, api string) bool {
+	for _, a := range actions {
+		if iamGlobMatch(strings.ToLower(strings.TrimSpace(a)), api) {
+			return true
+		}
+	}
+	return false
+}
+
+// iamGlobMatch reports whether pattern matches s. "*" matches any run of
+// characters (also none) and "?" matches exactly one character. Both inputs
+// must already be lower case.
+func iamGlobMatch(pattern, s string) bool {
+	p, i := 0, 0
+	star, mark := -1, 0
+	for i < len(s) {
+		switch {
+		case p < len(pattern) && (pattern[p] == '?' || pattern[p] == s[i]):
+			p++
+			i++
+		case p < len(pattern) && pattern[p] == '*':
+			star = p
+			mark = i
+			p++
+		case star >= 0:
+			p = star + 1
+			mark++
+			i = mark
+		default:
+			return false
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
 }
 
 // detectPrincipalResource analyzes a principal ARN and determines:

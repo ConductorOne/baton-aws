@@ -16,7 +16,6 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/annotations"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	entitlementSdk "github.com/conductorone/baton-sdk/pkg/types/entitlement"
-	"github.com/conductorone/baton-sdk/pkg/types/grant"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
@@ -36,6 +35,9 @@ type roleResourceType struct {
 
 	// syncResourceTags gates the per-role iam:ListRoleTags call. See tags.go.
 	syncResourceTags bool
+
+	// skips adds up skipped trust principals for each sync, for the log.
+	skips *syncSkips
 }
 
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -130,10 +132,7 @@ func (o *roleResourceType) Entitlements(_ context.Context, resource *v2.Resource
 		Id: V1MembershipEntitlementID(resource.Id),
 	})
 	member := entitlementSdk.NewAssignmentEntitlement(resource, roleAssignmentEntitlement, entitlementSdk.WithGrantableTo(
-		resourceTypeIAMUser,
-		resourceTypeRole,
-		resourceTypeIAMGroup,
-		resourceTypeSSOUser,
+		roleAssignmentGrantableTo...,
 	))
 	member.Description = fmt.Sprintf("Can assume the %s role in AWS", resource.DisplayName)
 	member.Annotations = annos
@@ -197,7 +196,7 @@ func (o *roleResourceType) Grants(
 		}
 
 		if roleResp.Role.AssumeRolePolicyDocument != nil {
-			principals, err := extractTrustPrincipals(
+			tp, err := extractTrustPrincipalsByKind(
 				awsSdk.ToString(roleResp.Role.AssumeRolePolicyDocument),
 			)
 			if err != nil {
@@ -207,41 +206,16 @@ func (o *roleResourceType) Grants(
 					zap.Error(err),
 				)
 			} else {
-				for _, principalARN := range principals {
-					principalResourceType, principalID, ok := detectPrincipalResource(principalARN)
-					if !ok {
-						continue
-					}
-
-					principal, errCreateResource := resourceSdk.NewResourceID(principalResourceType, principalID)
-					if errCreateResource != nil {
-						l.Warn("baton-aws: failed to create principal resource, skipping grant",
-							zap.Error(errCreateResource),
-							zap.String("principal_arn", principalARN),
-						)
-						continue
-					}
-
-					var grantAnnos annotations.Annotations
-					if principalResourceType == resourceTypeRole {
-						grantAnnos.Update(&v2.GrantExpandable{
-							EntitlementIds: []string{
-								fmt.Sprintf("%s:%s:%s", resourceTypeRole.Id, principalID, roleAssignmentEntitlement),
-							},
-						})
-					}
-
-					newGrant := grant.NewGrant(
-						resource,
-						roleAssignmentEntitlement,
-						principal,
+				trustGrants, skips := grantsForTrust(resource, tp)
+				grants = append(grants, trustGrants...)
+				if skips.total() > 0 {
+					l.Debug("baton-aws: skipped trust principals for role",
+						zap.String("role_arn", resource.Id.Resource),
+						zap.Int(skipWildcard, skips.Wildcard),
+						zap.Int(skipUnsupported, skips.Unsupported),
 					)
-
-					if len(grantAnnos) > 0 {
-						newGrant.Annotations = grantAnnos
-					}
-					grants = append(grants, newGrant)
 				}
+				o.skips.forSync(opts.SyncID).record(ctx, skips)
 			}
 		}
 	}
@@ -283,6 +257,7 @@ func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, s
 		awsClientFactory:    awsClientFactory,
 		syncIAMPolicyGrants: syncIAMPolicyGrants,
 		syncResourceTags:    syncResourceTags,
+		skips:               &syncSkips{},
 	}
 }
 
