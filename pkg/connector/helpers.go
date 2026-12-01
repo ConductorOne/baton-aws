@@ -598,8 +598,8 @@ const errCodeRegionDisabled = "RegionDisabledException"
 //
 //   - AccessDenied: the role is absent, does not trust the caller, or the caller's own
 //     policy does not allow assuming it. STS does not distinguish these, so a mistyped
-//     role name also lands here; List warns when no account on a page accepts the
-//     role and at least one refuses it, sampled on its own counter.
+//     role name also lands here; logSkippedAccounts adds a hint naming the role when
+//     a page refuses accounts while no account in the sync has accepted the role yet.
 //   - RegionDisabledException: STS is not activated for that account in this region.
 //
 // Anything else — throttling (after the SDK's own retries), 5xx, network errors, context

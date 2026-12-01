@@ -441,7 +441,7 @@ func TestBuildAccountPage(t *testing.T) {
 			require.Equal(t, "BatonRole", w["role_name"])
 			require.Equal(t, tc.wantRefused, nilIfEmpty(w["refused_account_ids"]))
 			require.Equal(t, tc.wantRegionDisabled, nilIfEmpty(w["region_disabled_account_ids"]))
-			require.InDelta(t, tc.wantAssumed, w["accounts_assumed"], 0)
+			require.InDelta(t, tc.wantAssumed, w["accounts_assumed_on_page"], 0)
 			require.InDelta(t, 1, w["total_occurrences"], 0)
 		})
 	}
@@ -553,6 +553,12 @@ func TestMemberAccountListThrottledAssumeRoleIsRetryable(t *testing.T) {
 		},
 		"secrets.List": func(ctx context.Context, f *AWSClientFactory) error {
 			_, _, err := (&secretResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		// Reaches GetIAMClient through IAMClientForEntityARN, from the entity's ARN.
+		"inline_policy.List": func(ctx context.Context, f *AWSClientFactory) error {
+			roleParent := &v2.ResourceId{ResourceType: resourceTypeRole.Id, Resource: "arn:aws:iam::" + memberID + ":role/app"}
+			_, _, err := (&inlinePolicyResourceType{awsClientFactory: f}).List(ctx, roleParent, resourceSdk.SyncOpAttrs{})
 			return err
 		},
 	}

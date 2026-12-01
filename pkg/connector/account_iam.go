@@ -197,7 +197,7 @@ func (o *accountIAMResourceType) logSkippedAccounts(ctx context.Context, tally *
 		zap.String("role_name", o.awsClientFactory.config.IamAssumeRoleName),
 		zap.Strings("refused_account_ids", tally.refused),
 		zap.Strings("region_disabled_account_ids", tally.regionDisabled),
-		zap.Int("accounts_assumed", tally.assumed),
+		zap.Int("accounts_assumed_on_page", tally.assumed),
 		zap.Int64("total_occurrences", count),
 	)
 }
