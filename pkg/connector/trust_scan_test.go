@@ -216,19 +216,21 @@ func TestScanTrustDedupeAcrossRolesAndAccounts(t *testing.T) {
 		{id: testRoleAcct, trustDoc: scanDocs(t, lambda, lambda, lambda, trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", samlARN)))},
 		{id: testPeerAcct, trustDoc: scanDocs(t, lambdaUpper, lambda, trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", samlARN)))},
 	}
-	res := scanTrust(accounts, accountParents{}, nil)
+	res, err := scanTrust(accounts, accountParents{})
+	require.NoError(t, err)
 	require.Len(t, res.services, 1, "one resource for 5 roles in 2 accounts and case variants")
 	assert.Equal(t, "service:lambda.amazonaws.com", res.services[0].id)
-	assert.Equal(t, "lambda.amazonaws.com", res.services[0].name, "first spelling is the display name")
+	assert.Equal(t, "lambda.amazonaws.com", res.services[0].name, "display name is the lower-case name")
 	require.Len(t, res.providers, 1)
 }
 
 func TestScanTrustCaseVariantsMatchGrantIDs(t *testing.T) {
 	doc := trustDoc(t, svcStmt("sts:AssumeRole", "Lambda.amazonaws.com"))
 	doc2 := trustDoc(t, svcStmt("sts:AssumeRole", "LAMBDA.amazonaws.com"))
-	res := scanTrust([]scannedAccount{{id: testRoleAcct, trustDoc: []string{doc, doc2}}}, accountParents{}, nil)
+	res, err := scanTrust([]scannedAccount{{id: testRoleAcct, trustDoc: []string{doc, doc2}}}, accountParents{})
+	require.NoError(t, err)
 	require.Len(t, res.services, 1)
-	assert.Equal(t, "Lambda.amazonaws.com", res.services[0].name, "first spelling is the display name")
+	assert.Equal(t, "lambda.amazonaws.com", res.services[0].name, "display name is the lower-case name")
 	resources, _, err := servicePrincipalResources(res.services)
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
@@ -247,20 +249,12 @@ func TestScanTrustProviderParents(t *testing.T) {
 	)}
 	accounts := []scannedAccount{{id: testRoleAcct, trustDoc: docs}}
 
-	byID := func(res scanResult) map[string]scannedProvider {
-		m := map[string]scannedProvider{}
-		for _, p := range res.providers {
-			m[p.id] = p
-		}
-		return m
-	}
-
 	t.Run("account_iam mode", func(t *testing.T) {
 		parents := accountParents{
 			resourceType: resourceTypeAccountIam,
 			ids:          map[string]bool{testRoleAcct: true, testPeerAcct: true},
 		}
-		m := byID(scanTrust(accounts, parents, nil))
+		m := scanByID(t, accounts, parents)
 		require.Len(t, m, 4)
 		assert.Equal(t, resourceTypeAccountIam, m[samlARN].parentType)
 		assert.Equal(t, testRoleAcct, m[samlARN].parentAccountID)
@@ -271,13 +265,13 @@ func TestScanTrustProviderParents(t *testing.T) {
 
 	t.Run("account mode", func(t *testing.T) {
 		parents := accountParents{resourceType: resourceTypeAccount, ids: map[string]bool{testRoleAcct: true}}
-		m := byID(scanTrust(accounts, parents, nil))
+		m := scanByID(t, accounts, parents)
 		assert.Equal(t, resourceTypeAccount, m[samlARN].parentType)
 		assert.Nil(t, m[peerOIDCARN].parentType)
 	})
 
 	t.Run("single-account mode", func(t *testing.T) {
-		m := byID(scanTrust(accounts, accountParents{}, nil))
+		m := scanByID(t, accounts, accountParents{})
 		require.Len(t, m, 4)
 		for id, p := range m {
 			assert.Nil(t, p.parentType, id)
@@ -369,4 +363,38 @@ func TestCapabilitiesFileMatchesBinary(t *testing.T) {
 	want, err := os.ReadFile(filepath.Join(root, "baton_capabilities.json"))
 	require.NoError(t, err)
 	assert.Equal(t, string(want), string(got), "regenerate baton_capabilities.json")
+}
+
+func scanByID(t *testing.T, accounts []scannedAccount, parents accountParents) map[string]scannedProvider {
+	t.Helper()
+	res, err := scanTrust(accounts, parents)
+	require.NoError(t, err)
+	m := map[string]scannedProvider{}
+	for _, p := range res.providers {
+		m[p.id] = p
+	}
+	return m
+}
+
+func TestScanTrustNamesDoNotDependOnPageOrder(t *testing.T) {
+	svcA := trustDoc(t, svcStmt("sts:AssumeRole", "EC2.amazonaws.com"))
+	svcB := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
+	provA := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", "Cognito-Identity.amazonaws.com"))
+	provB := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", "cognito-identity.amazonaws.com"))
+	for _, order := range [][]string{{svcA, svcB, provA, provB}, {svcB, svcA, provB, provA}} {
+		res, err := scanTrust([]scannedAccount{{id: testRoleAcct, trustDoc: order}}, accountParents{})
+		require.NoError(t, err)
+		require.Len(t, res.services, 1)
+		assert.Equal(t, "service:ec2.amazonaws.com", res.services[0].id)
+		assert.Equal(t, "ec2.amazonaws.com", res.services[0].name)
+		require.Len(t, res.providers, 1)
+		assert.Equal(t, "federated:cognito-identity.amazonaws.com", res.providers[0].id)
+		assert.Equal(t, "cognito-identity.amazonaws.com", res.providers[0].name)
+	}
+}
+
+func TestScanTrustParseErrorFailsTheScan(t *testing.T) {
+	_, err := scanTrust([]scannedAccount{{id: testRoleAcct, trustDoc: []string{"not json"}}}, accountParents{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), testRoleAcct)
 }
