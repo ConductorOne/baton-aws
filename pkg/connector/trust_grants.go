@@ -44,6 +44,12 @@ type principalRef struct {
 // accountPrincipals is true, an account root ARN and a bare account ID give an
 // account_principal ref, and the two forms of one account give one ref. A bare
 // ID gets rolePartition. When it is false, they are counted as unsupported.
+// baton-aws supports the aws and aws-cn partitions. A trust policy can name an
+// account as arn:<partition>:iam::<acct>:root or as a bare <acct>. Both forms
+// must give the same ID. The bare form has no partition, so it takes the
+// partition of the role ARN. A role is always in the partition of the
+// connector, so this value is the same for all roles of a sync. It stays a
+// parameter, so the result depends only on the role ARN.
 // Every other principal is counted by reason. A ref appears once.
 func classifyTrustPrincipals(tp trustPrincipals, rolePartition string, accountPrincipals bool) ([]principalRef, skipCounts) {
 	var (

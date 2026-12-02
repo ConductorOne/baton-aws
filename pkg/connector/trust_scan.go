@@ -82,7 +82,9 @@ func newTrustAccumulator() *trustAccumulator {
 }
 
 // add reads one trust policy document of a role. rolePartition is the partition
-// of the role ARN, which a bare account ID takes. A service name and a bare
+// of the role ARN, which a bare account ID takes. The root form and the bare
+// form of one account must give one account principal, in the partition of the
+// role. The grants use the same value, so the IDs match. A service name and a bare
 // provider name are lower case, so the display name does not depend on the page
 // order.
 func (a *trustAccumulator) add(doc, rolePartition string) error {

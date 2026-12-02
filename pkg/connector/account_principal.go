@@ -44,6 +44,20 @@ func (o *accountPrincipalResourceType) List(ctx context.Context, parentId *v2.Re
 	return rv, &resourceSdk.SyncOpResults{NextPageToken: next}, nil
 }
 
+// accountPrincipalDisplayName names an account principal. A synced account gets
+// "<name> (root)", an external account gets "<name> (external)". The label is
+// the account ID when no name is known, so the same helper serves both cases.
+func accountPrincipalDisplayName(name, accountID string, synced bool) string {
+	label := name
+	if label == "" {
+		label = accountID
+	}
+	if synced {
+		return label + " (root)"
+	}
+	return label + " (external)"
+}
+
 // accountPrincipalResources builds one system user for each account principal.
 // The login is the root ARN. The user has no email.
 func accountPrincipalResources(principals []scannedAccountPrincipal) ([]*v2.Resource, error) {

@@ -184,7 +184,10 @@ func partitionOfARN(value string) string {
 // accountPrincipalID returns the account principal that a trust policy value
 // names. It accepts arn:<partition>:iam::<12 digits>:root and a bare 12-digit
 // account ID. The ID is the root ARN. A bare ID gets rolePartition, the
-// partition of the role ARN. Any other value is not an account principal. The
+// partition of the role ARN. A trust policy can name an account in the root
+// form or in the bare form, and both must give the same ID. The bare form has
+// no partition. A role cannot be in another partition than the connector, so
+// the role partition is the correct one. Any other value is not an account principal. The
 // scan and the grants both use this function, so a grant principal ID always
 // equals the ID of the emitted resource.
 func accountPrincipalID(value, rolePartition string) (accountPrincipalRef, bool) {

@@ -83,17 +83,3 @@ func iamUserDisplayName(userName, accountName, accountID string, disambiguate bo
 	}
 	return userName + " (" + label + ")"
 }
-
-// accountPrincipalDisplayName names an account principal. A synced account gets
-// "<name> (root)", an external account gets "<name> (external)". The label is
-// the account ID when no name is known, so the same helper serves both cases.
-func accountPrincipalDisplayName(name, accountID string, synced bool) string {
-	label := name
-	if label == "" {
-		label = accountID
-	}
-	if synced {
-		return label + " (root)"
-	}
-	return label + " (external)"
-}

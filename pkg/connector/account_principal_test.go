@@ -275,6 +275,24 @@ func TestScanAccountPrincipalsPartitions(t *testing.T) {
 	}
 }
 
+func TestRootAndBareAccountInAWSCNGiveOnePrincipalAndGrant(t *testing.T) {
+	const partition = "aws-cn"
+	doc := rootDoc(t, "sts:AssumeRole", rootARNIn(partition, testPeerAcct), testPeerAcct)
+	want := rootARNIn(partition, testPeerAcct)
+
+	own := newTestPage(partition, testRoleAcct, doc)
+	clients := map[string]*fakeListRoles{testRoleAcct: {pages: map[string]iam.ListRolesOutput{"": own}}}
+	m, total := principalsByID(accountScan(t, false, false, testRoleAcct, nil, clients))
+	require.Len(t, m, 1)
+	assert.Equal(t, 1, total, "one account principal in the scan")
+	assert.Contains(t, m, want)
+
+	role, err := newRoleResourceForTest("arn:" + partition + ":iam::" + testRoleAcct + ":role/target")
+	require.NoError(t, err)
+	grants, _ := grantsForTrust(role, parseTP(t, doc), trustGrantScope{accountPrincipals: true})
+	assert.Equal(t, []string{"account_principal=" + want}, principalIDs(grants), "one grant")
+}
+
 func TestScanAccountPrincipalsPairingAndWildcards(t *testing.T) {
 	clients := map[string]*fakeListRoles{testRoleAcct: onePage(
 		rootDoc(t, "sts:AssumeRoleWithSAML", rootARN(testPeerAcct)),
