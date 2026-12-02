@@ -459,7 +459,7 @@ Next, you will create an inline policy to define the specific data this role can
     * iam:ListGroups: Allows C1 to retrieve a list of all IAM groups.
     * iam:ListRoles: Allows C1 to retrieve a list of all IAM roles.
     * iam:GetGroup: Required to see which users belong to which groups. ListGroups only provides the group names, while GetGroup identifies the specific members.
-    * iam:GetRole: Allows C1 to retrieve detailed information about specific roles, including their trust relationships.
+    * iam:GetRole: Required to sync role grants. It allows C1 to read the trust policy of each role. If it is missing, the role grants sync fails with a permission error, and C1 keeps the data from the previous sync.
 
     **Access key activity** These permissions populate `access_key_last_used` on each IAM user. Enable **Sync secrets** to also sync each key as its own secret resource with status and per-key activity. For Organizations sync, the assumed role in every member account needs these permissions so member-account keys are included.
 
