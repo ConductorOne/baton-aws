@@ -45,10 +45,13 @@ func (o *servicePrincipalResourceType) List(ctx context.Context, parentId *v2.Re
 func servicePrincipalResources(services []serviceRef) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {
 	rv := make([]*v2.Resource, 0, len(services))
 	for _, s := range services {
-		serviceName, _, _ := strings.Cut(s.name, ".")
+		// aws_service_prefix is the first label of the service host name (for
+		// example "lambda" from "lambda.amazonaws.com"). It is not always the
+		// product name.
+		servicePrefix, _, _ := strings.Cut(s.name, ".")
 		profile := map[string]interface{}{
 			"aws_service_principal": s.name,
-			"service_name":          serviceName,
+			"aws_service_prefix":    servicePrefix,
 		}
 		r, err := resourceSdk.NewAppResource(
 			s.name,

@@ -252,6 +252,7 @@ func TestScanAccountPrincipalsUnreachableAccountIsExternal(t *testing.T) {
 	h := newScanHarness(testRoleAcct, true, true, nil, clients)
 	h.src.orgs = &namedOrgs{accounts: map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}}
 	h.src.needOwnAccount = true
+	h.assumeErr[testPeerAcct] = stsAccessDenied()
 	pages := h.drive(t, "s1")
 	m, _ := principalsByID(pages)
 	p := m[rootARN(testPeerAcct)]
