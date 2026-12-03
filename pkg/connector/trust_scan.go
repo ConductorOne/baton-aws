@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
@@ -174,7 +176,6 @@ type trustScanPlan struct {
 	ownID        string
 	others       []string
 	parentType   *v2.ResourceType
-	assumable    map[string]bool
 	assumeFailed map[string]bool
 }
 
@@ -185,7 +186,7 @@ func (s *trustScanSource) planFor(ctx context.Context, syncID string) (*trustSca
 	if s.plan != nil && s.syncID == syncID {
 		return s.plan, nil
 	}
-	plan := &trustScanPlan{assumable: map[string]bool{}, assumeFailed: map[string]bool{}}
+	plan := &trustScanPlan{assumeFailed: map[string]bool{}}
 	if s.crossAccount || s.orgsEnabled {
 		ownID, err := s.callerAccount(ctx)
 		if err != nil {
@@ -242,43 +243,69 @@ func (p *trustScanPlan) next(current string) (string, bool) {
 	return p.others[i], true
 }
 
-// client returns the IAM client of an account, or nil when the connector cannot
-// assume into it. The answer is the same for the whole sync, so the parent of a
-// provider does not depend on the page order.
-func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accountID string) iam.ListRolesAPIClient {
+// isAssumeDenied reports whether err says that STS refused to let the connector
+// assume the role of an account. Only this answer is stable: the role is missing or
+// does not trust the connector. The check reads the AWS error code directly, because
+// isAccessDeniedError treats an STS denial as a credentials failure on purpose.
+func isAssumeDenied(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case errCodeAccessDenied, errCodeAccessDeniedException:
+		return true
+	}
+	return false
+}
+
+// client returns the IAM client of an account. It returns a nil client and no error
+// when STS denies the assume role: the account is skipped for the whole sync. Any
+// other error is returned, so the page fails and the SDK retries it.
+//
+// The answer for an account is the same for the whole sync, so the parent of a
+// provider does not depend on the page order. A working client comes from the cache
+// of the client factory. A denial comes from the assumeFailed memo of the plan.
+func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accountID string) (iam.ListRolesAPIClient, error) {
 	if accountID == plan.ownID {
-		return s.ownIAM
+		return s.ownIAM, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if plan.assumeFailed[accountID] {
-		return nil
+		return nil, nil
 	}
 	client, err := s.iamForAccount(ctx, accountID)
 	if err != nil {
-		ctxzap.Extract(ctx).Info("baton-aws: skipping account in trust scan",
-			zap.String("accountId", accountID), zap.Error(err))
-		plan.assumeFailed[accountID] = true
-		return nil
+		if isAssumeDenied(err) {
+			ctxzap.Extract(ctx).Info("baton-aws: skipping account in trust scan",
+				zap.String("accountId", accountID), zap.Error(err))
+			plan.assumeFailed[accountID] = true
+			return nil, nil
+		}
+		return nil, wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
 	}
-	plan.assumable[accountID] = true
-	return client
+	return client, nil
 }
 
 // scanned says whether the scan reads the account and the sync emits an account
 // resource for it. Only then does a provider of that account get the parent.
-func (s *trustScanSource) scanned(ctx context.Context, plan *trustScanPlan, accountID string) bool {
+func (s *trustScanSource) scanned(ctx context.Context, plan *trustScanPlan, accountID string) (bool, error) {
 	if plan.parentType == nil || accountID == "" {
-		return false
+		return false, nil
 	}
 	if accountID == plan.ownID {
-		return true
+		return true, nil
 	}
 	i := sort.SearchStrings(plan.others, accountID)
 	if i >= len(plan.others) || plan.others[i] != accountID {
-		return false
+		return false, nil
 	}
-	return s.client(ctx, plan, accountID) != nil
+	client, err := s.client(ctx, plan, accountID)
+	if err != nil {
+		return false, err
+	}
+	return client != nil, nil
 }
 
 // page scans one account, or one ListRoles page of it. pageToken is empty for
@@ -314,7 +341,10 @@ func (s *trustScanSource) page(ctx context.Context, syncID, pageToken string) (s
 	}
 	var client iam.ListRolesAPIClient
 	if known {
-		client = s.client(ctx, plan, account)
+		client, err = s.client(ctx, plan, account)
+		if err != nil {
+			return scanResult{}, "", err
+		}
 	}
 	if client == nil {
 		token, err := nextAccount()
@@ -343,7 +373,14 @@ func (s *trustScanSource) page(ctx context.Context, syncID, pageToken string) (s
 
 	parents := accountParents{resourceType: plan.parentType, ids: map[string]bool{}}
 	for _, p := range acc.providers {
-		if p.accountID != "" && s.scanned(ctx, plan, p.accountID) {
+		if p.accountID == "" {
+			continue
+		}
+		ok, err := s.scanned(ctx, plan, p.accountID)
+		if err != nil {
+			return scanResult{}, "", err
+		}
+		if ok {
 			parents.ids[p.accountID] = true
 		}
 	}
