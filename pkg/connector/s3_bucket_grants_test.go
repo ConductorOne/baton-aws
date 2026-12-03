@@ -13,6 +13,7 @@ import (
 	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/cli"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -349,5 +350,39 @@ func TestS3BucketGrantsCarrySlimBucketTarget(t *testing.T) {
 		require.Equal(t, grantsTest, g.GetEntitlement().GetResource().GetId().GetResource())
 		require.Equal(t, resourceTypeS3Bucket.GetId(), g.GetEntitlement().GetResource().GetId().GetResourceType())
 		require.Nil(t, g.GetEntitlement().GetResource().GetProfile())
+	}
+}
+
+// The grants flag only takes effect when s3_bucket is part of the run: with the
+// type filtered out the registered syncer keeps its base, grant-free shape.
+func TestS3BucketGrantsFlagFollowsFilter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *cli.ConnectorOpts
+		want bool
+	}{
+		{name: "no filter", opts: nil, want: true},
+		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"s3_bucket"}}, want: true},
+		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connector := &AWS{
+				syncS3Buckets:      willSyncS3Buckets(tc.opts),
+				syncS3BucketGrants: true,
+				partition:          "aws",
+				globalRegion:       "us-east-1",
+				iamClient:          &iam.Client{},
+				awsClientFactory:   &AWSClientFactory{},
+			}
+			found := false
+			for _, syncer := range connector.ResourceSyncers(context.Background()) {
+				if b, ok := syncer.(*s3BucketResourceType); ok {
+					found = true
+					require.Equal(t, tc.want, b.writeEntitlement)
+					require.Equal(t, tc.want, b.grants != nil)
+				}
+			}
+			require.True(t, found, "the s3_bucket syncer is always registered")
+		})
 	}
 }
