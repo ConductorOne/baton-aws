@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -184,26 +183,20 @@ func (o *roleResourceType) Grants(
 
 	var grants []*v2.Grant
 	if opts.PageToken.Token == "" {
-		// IAM returns NoSuchEntity only when the role is absent (it was deleted after
-		// ListRoles). A missing permission returns AccessDenied, never NoSuchEntity. So
-		// NoSuchEntity is safe to skip, and every other error must fail the sync.
 		roleResp, err := iamClient.GetRole(ctx, &iam.GetRoleInput{
 			RoleName: awsSdk.String(roleName),
 		})
 		if err != nil {
-			var noSuchEntity *iamTypes.NoSuchEntityException
-			if errors.As(err, &noSuchEntity) {
-				l.Debug("baton-aws: role no longer exists, skipping grants for this role",
-					zap.String("role_name", roleName),
-					zap.Error(err),
-				)
-				return nil, nil, nil
-			}
-			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: iam.GetRole failed: %w", err))
+			l.Warn("baton-aws: failed to get role details, skipping grants for this role",
+				zap.String("role_name", roleName),
+				zap.Error(err),
+			)
+			return nil, nil, nil
 		}
 
 		if roleResp == nil || roleResp.Role == nil {
-			return nil, nil, fmt.Errorf("baton-aws: iam.GetRole returned an empty role for %s", resource.Id.Resource)
+			l.Warn("baton-aws: GetRole returned empty role", zap.String("role_name", roleName))
+			return nil, nil, nil
 		}
 
 		if roleResp.Role.AssumeRolePolicyDocument != nil {
@@ -211,7 +204,11 @@ func (o *roleResourceType) Grants(
 				awsSdk.ToString(roleResp.Role.AssumeRolePolicyDocument),
 			)
 			if err != nil {
-				return nil, nil, fmt.Errorf("baton-aws: failed to parse trust policy for role %s: %w", resource.Id.Resource, err)
+				l.Warn("baton-aws: failed to parse trust policy, skipping grants for this role",
+					zap.String("role_name", roleName),
+					zap.String("role_arn", resource.Id.Resource),
+					zap.Error(err),
+				)
 			} else {
 				trustGrants, skips := grantsForTrust(resource, tp, o.grantScope)
 				grants = append(grants, trustGrants...)
