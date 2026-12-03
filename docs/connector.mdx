@@ -207,7 +207,7 @@ Each bucket resource carries these attributes:
 | `bucket_policy_status` | `present`, `none` (the bucket has no bucket policy), or `unavailable` (S3 refused to return the policy: access denied, or the connector's role is not in the bucket owner's account) |
 | `policy_document` | The bucket policy JSON with its keys in sorted order, only when `bucket_policy_status` is `present` |
 
-Buckets carry no entitlements or grants.
+By default buckets carry no entitlements or grants. To also see which principals can write to them, turn on [S3 bucket write grants](#s3-bucket-write-grants).
 
 Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. The connector's own account's buckets are top level, like its IAM users and roles. Member-account buckets are children of their `account_iam` resource and sync only when `account_iam` is synced. Either way, an access review can be scoped to one AWS account by the `aws_account_id` attribute. Directory buckets (S3 Express One Zone) are not synced.
 
@@ -227,7 +227,42 @@ Syncing S3 buckets needs the following permissions on the connector role and, fo
 
 Grant these permissions in **every** account the connector syncs: its own account and each member account. If any of those accounts is denied `s3:ListAllMyBuckets` — for example a member role provisioned for IAM only, or an SCP — the sync fails with a permission error naming the account, and keeps failing until the permission is granted or `s3_bucket` is left out of `--sync-resource-types` (or not opted in in C1). A member account the connector can assume a role into is never skipped for lacking S3 permissions. There is no per-account exclusion. A member account whose role the connector fails to assume is skipped entirely, IAM resources included. That includes a temporary failure, such as throttling or a network error that outlasts the retries, so a member account's buckets can disappear from one sync and return in the next.
 
-If S3 refuses `s3:GetBucketPolicy` for a bucket — for example because the bucket policy itself, an SCP, or a VPC endpoint policy denies reading it — the bucket is still synced, with `bucket_policy_status` set to `unavailable`. If the role is missing `s3:GetBucketPolicy` altogether, every bucket in that account is `unavailable` and the sync still succeeds, so check for accounts where every bucket is `unavailable`. A bucket deleted while the sync runs is left out. Throttling and other AWS errors fail the sync rather than skipping an account or recording a bucket as `none` or `unavailable`.
+If S3 refuses `s3:GetBucketPolicy` for a bucket — for example because the bucket policy itself, an SCP, or a VPC endpoint policy denies reading it — the bucket is still synced, with `bucket_policy_status` set to `unavailable`. If the role is missing `s3:GetBucketPolicy` altogether, every bucket in that account is `unavailable` and the sync still succeeds, so check for accounts where every bucket is `unavailable`. With **Sync S3 Bucket Grants** on, such a bucket is evaluated with identity policies only (see [S3 bucket write grants](#s3-bucket-write-grants)). A bucket deleted while the sync runs is left out. Throttling and other AWS errors fail the sync rather than skipping an account or recording a bucket as `none` or `unavailable`.
+
+### S3 bucket write grants
+
+Turn on **Sync S3 Bucket Grants** (`--sync-s3-bucket-grants`) to give every synced bucket a `write` entitlement ("Write") and grant it to the IAM users, roles, and groups whose policy text allows `s3:PutObject` or `s3:DeleteObject` on at least one object of the bucket. It applies only when the **S3 Bucket** resource type is synced, and is off by default. With it off, buckets have no entitlements or grants.
+
+The grant means "an attached policy says this principal can write objects here". It is **not** effective access. Not considered: service control policies, resource control policies, session policies, VPC endpoint policies, KMS key policies, ACLs, access points, S3 Block Public Access, and `Condition` blocks.
+
+How the connector decides, per account, once per sync:
+
+* It reads every user, role, group, and customer managed policy with `iam:GetAccountAuthorizationDetails`, and AWS-managed policies attached to them with `iam:GetPolicy` and `iam:GetPolicyVersion`. Only default policy versions are used.
+* A user's policies are its own, its attached managed policies, and those of its groups. A permissions boundary limits users and roles.
+* Each action is evaluated separately over the set of object keys, not by comparing pattern text. `Allow arn:aws:s3:::bucket/*` with `Deny arn:aws:s3:::bucket/logs/*` still grants, because other keys remain writable; a Deny that covers every allowed key removes the grant. `NotAction` and `NotResource` are supported.
+* A bucket policy statement that names a role or user by its exact ARN also grants. A user named there is not limited by its permissions boundary. Account roots, `*`, services, federated principals, and principals of other accounts do not grant. An unconditional `Deny` in the identity policies, the boundary, or the bucket policy removes the keys it covers.
+* An `Allow` with a `Condition` counts as allowing, because an access review prefers false positives that reviewers remove over missed access. A `Deny` with a `Condition` is not applied. The result can therefore include access that a condition would prevent. Policy variables such as `${aws:username}` are not resolved: an `Allow` matches every key the rest of the pattern matches, and a `Deny` ignores only its `Resource` entries that contain a variable and keeps the literal ones. A Deny whose `NotResource` contains a policy variable is not applied (over-report). If evaluating a policy hits its internal search bound, the principal is treated as able to write (over-report, logged at Debug).
+* Only principals in the bucket's own account are evaluated. A bucket in another account than a principal never grants it.
+* A bucket whose policy cannot be read (`bucket_policy_status` is `unavailable`, visible on the bucket) is evaluated with identity policies only: grants that only the bucket policy gives are missed, and its `Deny` statements are not applied. IAM permission errors still fail the sync. Grant `s3:GetBucketPolicy` in every synced account to avoid this.
+* Grants are only emitted to principal types (IAM users, roles, groups) that the run syncs.
+* Role grants expand through the role's `assignment` entitlement. Group grants are not expanded, because group members are evaluated individually.
+
+It needs these permissions in **every** synced account, in addition to the S3 permissions above:
+
+```json
+{
+  "Sid": "SyncS3BucketGrants",
+  "Effect": "Allow",
+  "Action": [
+    "iam:GetAccountAuthorizationDetails",
+    "iam:GetPolicy",
+    "iam:GetPolicyVersion"
+  ],
+  "Resource": "*"
+}
+```
+
+Any API error while reading an account's policies, including access denied, fails the sync, so that missing grants are never recorded as revocations.
 
 ## IAM user account identity
 
@@ -420,7 +455,8 @@ Next, you will create an inline policy to define the specific data this role can
             "iam:ListUserTags",
             "iam:ListRoleTags",
             "s3:ListAllMyBuckets",
-            "s3:GetBucketPolicy"
+            "s3:GetBucketPolicy",
+            "iam:GetAccountAuthorizationDetails"
           ],
           "Resource": "*"
         },
@@ -695,6 +731,7 @@ The permissions policy below is broken into several sections to align with these
 	        "iam:ListRoleTags",
 	        "s3:ListAllMyBuckets",
 	        "s3:GetBucketPolicy",
+	        "iam:GetAccountAuthorizationDetails",
 	        "iam:GetUser",
 	        "iam:ListAccessKeys",
 	        "iam:ListSigningCertificates",
@@ -1230,6 +1267,7 @@ resource "aws_iam_role" "ConductorOneIntegration" {
             "iam:ListRoleTags",
             "s3:ListAllMyBuckets",
             "s3:GetBucketPolicy",
+            "iam:GetAccountAuthorizationDetails",
             "sso:DescribePermissionSet",
             "sso:GetInlinePolicyForPermissionSet",
             "sso:ListAccountAssignments",

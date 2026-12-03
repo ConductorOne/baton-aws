@@ -19,6 +19,8 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
+	"github.com/conductorone/baton-sdk/pkg/cli"
+	"github.com/conductorone/baton-sdk/pkg/connectorbuilder"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
@@ -405,6 +407,30 @@ func TestS3BucketRegisteredInCapabilities(t *testing.T) {
 	for _, syncer := range DefaultCapabilitiesBuilder().ResourceSyncers(context.Background()) {
 		if syncer.ResourceType(context.Background()).GetId() == resourceTypeS3Bucket.Id {
 			found = true
+			rt := syncer.ResourceType(context.Background())
+			var perms *v2.CapabilityPermissions
+			skipEnt := false
+			for _, a := range rt.GetAnnotations() {
+				if p, uerr := a.UnmarshalNew(); uerr == nil {
+					switch m := p.(type) {
+					case *v2.CapabilityPermissions:
+						perms = m
+					case *v2.SkipEntitlements:
+						skipEnt = true
+					}
+				}
+			}
+			require.True(t, skipEnt)
+			require.NotNil(t, perms)
+			var names []string
+			for _, p := range perms.GetPermissions() {
+				names = append(names, p.GetPermission())
+			}
+			require.ElementsMatch(t, []string{"s3:ListAllMyBuckets", "s3:GetBucketPolicy", "iam:GetAccountAuthorizationDetails", "iam:GetPolicy", "iam:GetPolicyVersion"}, names)
+			ents, _, err := syncer.(connectorbuilder.StaticEntitlementSyncerV2).StaticEntitlements(context.Background(), resourceSdk.SyncOpAttrs{})
+			require.NoError(t, err)
+			require.Len(t, ents, 1)
+			require.Equal(t, "write", ents[0].GetSlug())
 		}
 	}
 	require.True(t, found)
