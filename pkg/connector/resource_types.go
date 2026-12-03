@@ -115,6 +115,32 @@ var (
 			),
 		),
 	}
+	// resourceTypeServicePrincipal is an AWS service (for example
+	// lambda.amazonaws.com) that a role trust policy lets assume the role. It comes
+	// from the trust policy scan. The grants live on the role, so the type has no
+	// entitlements or grants of its own.
+	resourceTypeServicePrincipal = &v2.ResourceType{
+		Id:          "service_principal",
+		DisplayName: "Service Principal",
+		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_APP},
+		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
+			capabilityPermissions("iam:ListRoles"),
+		),
+	}
+	// resourceTypeIdentityProvider is a SAML or OIDC identity provider that a role
+	// trust policy lets assume the role. It comes from the trust policy scan.
+	resourceTypeIdentityProvider = &v2.ResourceType{
+		Id:          "identity_provider",
+		DisplayName: "Identity Provider",
+		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_APP},
+		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
+			capabilityPermissions("iam:ListRoles"),
+		),
+	}
 	resourceTypeAccountIam = &v2.ResourceType{
 		Id:          "account_iam",
 		DisplayName: "Account IAM",

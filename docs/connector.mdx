@@ -25,6 +25,8 @@ If you're setting up AWS with C1 for the first time, you're in the right place.
 | Secrets - Access keys | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Organization Root / Organizational Unit (Sparse ACLs)\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Permission Set / Permission Set Assignment (Sparse ACLs)\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\* |
+| Service principals (from role trust policies)\*\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
+| Identity providers, SAML and OIDC (from role trust policies)\*\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | IAM managed policies | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\*\*\* |
 | Inline policies | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\*\*\* |
 
@@ -33,6 +35,8 @@ The AWS connector supports [automatic account provisioning and deprovisioning](/
 \*The connector can provision to accounts via permissions sets only if Identity Center is enabled.
 
 \*\*Sparse ACL resources are opt-in — see [Sparse ACLs: Organizations and permission sets as scoped bindings](#sparse-acls-organizations-and-permission-sets-as-scoped-bindings) below.
+
+\*\*\*\*Opt-in — see [Role trust policy principals](#role-trust-policy-principals) below.
 
 \*\*\*Requires the optional `IAMPolicyProvisioning` permissions shown in the Identity Center setup policy; add the same statement to the IAM setup policy if you use it. Inline policies support revoke only; permission set inline policies cannot be revoked.
 
@@ -188,6 +192,24 @@ The connector syncs AWS IAM policies as resources in their own right, alongside 
 Each policy resource carries its policy document (the JSON that defines which actions the policy allows or denies) as a resource attribute, so reviewers can see what a policy actually grants instead of only its name.
 
 Syncing policy documents requires the policy read permissions listed in the IAM policies below (`iam:GetPolicy`, `iam:GetPolicyVersion`, and the `iam:Get*Policy` / `iam:List*Policies` actions). If these permissions are missing, the connector logs a warning and syncs the policy resources without their document contents rather than failing the sync — so a policy that appears with no document is usually a missing-permission symptom rather than an empty policy.
+
+## Role trust policy principals
+
+The connector reads the trust policy of each IAM role and syncs the principals that can assume the role:
+
+- **Service principals** — AWS services such as `lambda.amazonaws.com`. A service principal gets a grant to the role only when the trust policy allows `sts:AssumeRole`.
+- **Identity providers** — SAML and OIDC providers that the trust policy names. A SAML provider gets a grant only with `sts:AssumeRoleWithSAML`. An OIDC provider, by ARN or by bare name such as `cognito-identity.amazonaws.com`, gets a grant only with `sts:AssumeRoleWithWebIdentity`. Each provider carries its kind (`saml` or `oidc`). A provider ARN keeps the account it belongs to as its parent when the connector syncs that account. A provider in an account the connector does not sync, and a bare name, has no parent.
+
+Both types come from the trust policies only. The connector does not call the IAM provider APIs, so no new IAM permission is needed beyond `iam:ListRoles`. Each grant is an assignment of the role. A service principal appears once for the whole sync, even when many roles in many accounts trust it. Service names are matched without regard to case.
+
+Both types are opt-in. Enable the two types together: a grant to a type that is not selected is not synced.
+
+Limits of this model:
+
+- Conditions in the trust policy (for example `sub`, `aud` or `sts:ExternalId`) are not evaluated. They stay in the role's trust policy document, and a grant exists even when a condition would stop the principal.
+- `Deny` statements are not evaluated. A `Deny` statement does not remove a grant.
+- `iam:PassRole` is not modeled. A service that can use a role through `iam:PassRole` has no grant unless the trust policy names the service.
+- Permissions boundaries are not modeled.
 
 ## IAM user account identity
 

@@ -17,7 +17,19 @@ var roleAssignmentGrantableTo = []*v2.ResourceType{
 	resourceTypeRole,
 	resourceTypeIAMGroup,
 	resourceTypeSSOUser,
+	resourceTypeServicePrincipal,
+	resourceTypeIdentityProvider,
 }
+
+// trustGrantScope says which opt-in principal types the current sync emits. A
+// grant to a type that the sync does not emit would point at a missing resource.
+type trustGrantScope struct {
+	servicePrincipals bool
+	identityProviders bool
+}
+
+// allTrustGrants is the scope in which every opt-in principal type syncs.
+var allTrustGrants = trustGrantScope{servicePrincipals: true, identityProviders: true}
 
 // principalRef names the resource that a trust principal maps to.
 type principalRef struct {
@@ -62,15 +74,29 @@ func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
 // trust policy. It is a pure function, so tests need no AWS client. Role
 // principals get GrantExpandable. A principal that has no valid resource ID is
 // skipped and counted as unsupported, so it cannot drop the other grants.
-func grantsForTrust(role *v2.Resource, tp trustPrincipals) ([]*v2.Grant, skipCounts) {
-	return grantsForTrustWith(role, tp, resourceSdk.NewResourceID)
+func grantsForTrust(role *v2.Resource, tp trustPrincipals, scope trustGrantScope) ([]*v2.Grant, skipCounts) {
+	return grantsForTrustWith(role, tp, scope, resourceSdk.NewResourceID)
 }
 
 // newPrincipalID builds the resource ID of a principal. It is a seam for tests.
 type newPrincipalID func(*v2.ResourceType, any) (*v2.ResourceId, error)
 
-func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
+func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, scope trustGrantScope, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
 	refs, skips := classifyTrustPrincipals(tp)
+	if scope.servicePrincipals || scope.identityProviders {
+		services, providers, extra := classifyServiceAndProviders(tp)
+		skips.add(extra)
+		if scope.servicePrincipals {
+			for _, s := range services {
+				refs = append(refs, principalRef{resourceType: resourceTypeServicePrincipal, id: s.id})
+			}
+		}
+		if scope.identityProviders {
+			for _, p := range providers {
+				refs = append(refs, principalRef{resourceType: resourceTypeIdentityProvider, id: p.id})
+			}
+		}
+	}
 	grants := make([]*v2.Grant, 0, len(refs))
 	for _, ref := range refs {
 		principal, err := newID(ref.resourceType, ref.id)

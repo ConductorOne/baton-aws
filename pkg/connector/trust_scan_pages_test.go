@@ -1,0 +1,378 @@
+package connector
+
+import (
+	"context"
+	"errors"
+	"net"
+	"testing"
+
+	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
+	orgTypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeListRoles answers ListRoles by marker: pages[""] is the first page.
+type fakeListRoles struct {
+	pages map[string]iam.ListRolesOutput
+	calls int
+	err   error
+}
+
+func (f *fakeListRoles) ListRoles(_ context.Context, in *iam.ListRolesInput, _ ...func(*iam.Options)) (*iam.ListRolesOutput, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	page, ok := f.pages[awsSdk.ToString(in.Marker)]
+	if !ok {
+		return nil, errors.New("unexpected ListRoles marker")
+	}
+	return &page, nil
+}
+
+type fakeListAccounts struct{ ids []string }
+
+func (f *fakeListAccounts) ListAccounts(_ context.Context, _ *awsOrgs.ListAccountsInput, _ ...func(*awsOrgs.Options)) (*awsOrgs.ListAccountsOutput, error) {
+	out := &awsOrgs.ListAccountsOutput{}
+	for _, id := range f.ids {
+		out.Accounts = append(out.Accounts, orgTypes.Account{Id: awsSdk.String(id)})
+	}
+	return out, nil
+}
+
+func rolesPage(marker string, docs ...string) iam.ListRolesOutput {
+	out := iam.ListRolesOutput{}
+	for _, d := range docs {
+		out.Roles = append(out.Roles, iamTypes.Role{AssumeRolePolicyDocument: awsSdk.String(d)})
+	}
+	if marker != "" {
+		out.IsTruncated = true
+		out.Marker = awsSdk.String(marker)
+	}
+	return out
+}
+
+func onePage(docs ...string) *fakeListRoles {
+	return &fakeListRoles{pages: map[string]iam.ListRolesOutput{"": rolesPage("", docs...)}}
+}
+
+// scanHarness builds a trustScanSource over fake clients.
+type scanHarness struct {
+	src       *trustScanSource
+	accounts  map[string]*fakeListRoles // clients by account ID, the caller account too
+	assumeErr map[string]error
+	assumed   map[string]int
+}
+
+func newScanHarness(ownID string, crossAccount, orgs bool, orgAccountIDs []string, clients map[string]*fakeListRoles) *scanHarness {
+	h := &scanHarness{accounts: clients, assumeErr: map[string]error{}, assumed: map[string]int{}}
+	h.src = &trustScanSource{
+		crossAccount:  crossAccount,
+		orgsEnabled:   orgs,
+		ownIAM:        clients[ownID],
+		orgs:          &fakeListAccounts{ids: orgAccountIDs},
+		callerAccount: func(context.Context) (string, error) { return ownID, nil },
+		iamForAccount: func(_ context.Context, id string) (iam.ListRolesAPIClient, error) {
+			h.assumed[id]++
+			if err := h.assumeErr[id]; err != nil {
+				return nil, err
+			}
+			c, ok := h.accounts[id]
+			if !ok {
+				return nil, errors.New("no client")
+			}
+			return c, nil
+		},
+	}
+	return h
+}
+
+type scanPage struct {
+	result scanResult
+	token  string
+}
+
+// drive reads every page of one sync and returns them in order.
+func (h *scanHarness) drive(t *testing.T, syncID string) []scanPage {
+	t.Helper()
+	var pages []scanPage
+	token := ""
+	for i := 0; i < 50; i++ {
+		res, next, err := h.src.page(context.Background(), syncID, token)
+		require.NoError(t, err)
+		pages = append(pages, scanPage{res, next})
+		if next == "" {
+			return pages
+		}
+		token = next
+	}
+	t.Fatal("scan did not end")
+	return nil
+}
+
+func providerByID(pages []scanPage) map[string]scannedProvider {
+	m := map[string]scannedProvider{}
+	for _, p := range pages {
+		for _, pr := range p.result.providers {
+			m[pr.id] = pr
+		}
+	}
+	return m
+}
+
+func serviceIDs(pages []scanPage) []string {
+	seen := map[string]bool{}
+	var ids []string
+	for _, p := range pages {
+		for _, s := range p.result.services {
+			if !seen[s.id] {
+				seen[s.id] = true
+				ids = append(ids, s.id)
+			}
+		}
+	}
+	return ids
+}
+
+func TestTrustScanSingleAccountMode(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	saml := trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", samlARN))
+	own := onePage(lambda, saml)
+	h := newScanHarness("", false, false, nil, map[string]*fakeListRoles{"": own})
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 1)
+	assert.Equal(t, []string{"service:lambda.amazonaws.com"}, serviceIDs(pages))
+	got := providerByID(pages)
+	require.Len(t, got, 1)
+	for _, p := range got {
+		assert.Nil(t, p.parentType, "single-account mode has no account resource")
+	}
+	assert.Empty(t, h.assumed, "no cross-account client is built")
+}
+
+func TestTrustScanCrossAccountSkipsUnassumableAccount(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	ec2 := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
+	// The caller account is in the Organizations list. testOtherAcct cannot be assumed.
+	h := newScanHarness(testRoleAcct, true, true,
+		[]string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(lambda), testPeerAcct: onePage(ec2)})
+	h.assumeErr[testOtherAcct] = stsAccessDenied()
+
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 3, "own account, then one page for each other account")
+	assert.ElementsMatch(t, []string{"service:lambda.amazonaws.com", "service:ec2.amazonaws.com"}, serviceIDs(pages))
+	assert.Empty(t, pages[2].result.services, "the unassumable account gives an empty page, not an error")
+	assert.Empty(t, pages[2].token)
+	assert.Equal(t, 1, h.assumed[testOtherAcct], "the failed account is tried once for the sync")
+	assert.Equal(t, 1, h.assumed[testPeerAcct])
+}
+
+func TestTrustScanCrossAccountListRolesFailureFailsThePage(t *testing.T) {
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: {err: errors.New("AccessDenied")}})
+	_, next, err := h.src.page(context.Background(), "s1", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, next)
+	_, _, err = h.src.page(context.Background(), "s1", next)
+	require.Error(t, err, "a ListRoles error fails the page, as it fails the role List")
+}
+
+func TestTrustScanOrganizationsWithoutCrossAccountIAM(t *testing.T) {
+	saml := trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", samlARN, otherSAMLARN))
+	h := newScanHarness(testRoleAcct, false, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(saml)})
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 1, "only the caller account is scanned")
+	got := providerByID(pages)
+	own := got[mustProviderID(t, samlARN)]
+	require.NotNil(t, own.parentType)
+	assert.Equal(t, resourceTypeAccount.Id, own.parentType.Id)
+	assert.Equal(t, testRoleAcct, own.parentAccountID)
+	other := got[mustProviderID(t, otherSAMLARN)]
+	assert.Nil(t, other.parentType, "an account that is not scanned gives no parent")
+	assert.Empty(t, h.assumed)
+}
+
+func mustProviderID(t *testing.T, value string) string {
+	t.Helper()
+	ref, ok := identityProviderID(value)
+	require.True(t, ok)
+	return ref.id
+}
+
+func TestTrustScanProviderParentDoesNotDependOnPageOrder(t *testing.T) {
+	// The caller account trusts a provider of the peer account, and the peer
+	// account trusts it too. The parent must be the same on both pages.
+	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc), testPeerAcct: onePage(doc)})
+	h.assumeErr[testOtherAcct] = stsAccessDenied()
+	pages := h.drive(t, "s1")
+	id := mustProviderID(t, peerOIDCARN)
+	for i, p := range pages {
+		for _, pr := range p.result.providers {
+			if pr.id != id {
+				continue
+			}
+			require.NotNil(t, pr.parentType, "page %d", i)
+			assert.Equal(t, resourceTypeAccountIam.Id, pr.parentType.Id)
+			assert.Equal(t, testPeerAcct, pr.parentAccountID)
+		}
+	}
+
+	// A provider of the unassumable account gets no parent on any page.
+	unscanned := trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", otherSAMLARN))
+	h2 := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(unscanned), testPeerAcct: onePage(unscanned)})
+	h2.assumeErr[testOtherAcct] = stsAccessDenied()
+	for i, p := range h2.drive(t, "s1") {
+		for _, pr := range p.result.providers {
+			assert.Nil(t, pr.parentType, "page %d", i)
+		}
+	}
+}
+
+func TestTrustScanPagesAcrossAccountsAndListRolesPages(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	ec2 := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
+	s3 := trustDoc(t, svcStmt("sts:AssumeRole", "s3.amazonaws.com"))
+	peer := &fakeListRoles{pages: map[string]iam.ListRolesOutput{
+		"":   rolesPage("m1", ec2),
+		"m1": rolesPage("", s3),
+	}}
+	h := newScanHarness(testRoleAcct, true, true, []string{testPeerAcct, testRoleAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(lambda), testPeerAcct: peer})
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 3, "own account, then two ListRoles pages of the peer account")
+	assert.Equal(t, 2, peer.calls)
+	assert.Equal(t, []string{"service:lambda.amazonaws.com"}, serviceIDs(pages[:1]))
+	assert.Equal(t, []string{"service:ec2.amazonaws.com"}, serviceIDs(pages[1:2]))
+	assert.Equal(t, []string{"service:s3.amazonaws.com"}, serviceIDs(pages[2:3]))
+	assert.NotEmpty(t, pages[0].token)
+	assert.NotEmpty(t, pages[1].token)
+	assert.Empty(t, pages[2].token)
+
+	// A resumed sync builds the plan again and continues from the token.
+	h.src.plan = nil
+	res, _, err := h.src.page(context.Background(), "s2", pages[1].token)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"service:s3.amazonaws.com"}, serviceIDs([]scanPage{{result: res}}))
+}
+
+func TestTrustScanSameServiceInTwoAccounts(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(lambda), testPeerAcct: onePage(lambda)})
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 2)
+	// Each page emits the service. The SDK keeps one resource for each ID.
+	for i, p := range pages {
+		require.Len(t, p.result.services, 1, "page %d", i)
+		assert.Equal(t, "service:lambda.amazonaws.com", p.result.services[0].id)
+	}
+	assert.Len(t, serviceIDs(pages), 1)
+}
+
+func TestTrustScanParseErrorFailsThePage(t *testing.T) {
+	good := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	roles := onePage(good, "not json")
+	page := roles.pages[""]
+	page.Roles[1].Arn = awsSdk.String("arn:aws:iam::111111111111:role/bad")
+	roles.pages[""] = page
+	h := newScanHarness("111111111111", true, false, nil, map[string]*fakeListRoles{"111111111111": roles})
+	res, next, err := h.src.page(context.Background(), "sync", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "arn:aws:iam::111111111111:role/bad")
+	assert.Contains(t, err.Error(), "in account 111111111111")
+	assert.Empty(t, next)
+	assert.Empty(t, res.services)
+	assert.Empty(t, res.providers)
+}
+
+// A denial of AssumeRole skips the account. Every other error from the IAM client
+// factory fails the page, so the SDK retries it.
+func TestTrustScanAssumeErrorsFailThePageUnlessDenied(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{"access denied", stsAccessDenied(), false},
+		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, false},
+		{"throttling", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"}), true},
+		{"network", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, true},
+		{"context canceled", context.Canceled, true},
+		{"unknown", errors.New("boom"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+				map[string]*fakeListRoles{testRoleAcct: onePage()})
+			h.assumeErr[testPeerAcct] = tc.err
+			_, next, err := h.src.page(context.Background(), "s1", "")
+			require.NoError(t, err)
+			require.NotEmpty(t, next)
+			_, next, err = h.src.page(context.Background(), "s1", next)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Empty(t, next)
+				return
+			}
+			require.NoError(t, err)
+			assert.Empty(t, next)
+		})
+	}
+}
+
+// A provider of an account must not hide an assume error: scanned() returns it.
+func TestTrustScanProviderParentLookupReturnsAssumeError(t *testing.T) {
+	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc)})
+	h.assumeErr[testPeerAcct] = errors.New("connection reset")
+	_, _, err := h.src.page(context.Background(), "s1", "")
+	require.Error(t, err, "the first page reads the provider parent and must fail on a throttled account")
+}
+
+// The memo of an AccessDenied is reused: the account is tried once for the sync.
+func TestTrustScanAccessDeniedMemoIsReusedOnLaterPages(t *testing.T) {
+	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc)})
+	h.assumeErr[testPeerAcct] = stsAccessDenied()
+	h.assumeErr[testOtherAcct] = stsAccessDenied()
+	pages := h.drive(t, "s1")
+	require.Len(t, pages, 3)
+	assert.Equal(t, 1, h.assumed[testPeerAcct], "own page and own-account provider lookup, then the page of the account")
+	assert.Equal(t, 1, h.assumed[testOtherAcct])
+}
+
+func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
+	for _, scope := range []trustGrantScope{{}, {servicePrincipals: true}, {identityProviders: true}, allTrustGrants} {
+		c := &AWS{iamClient: &iam.Client{}, trustGrantScope: scope}
+		got := map[string]bool{}
+		for _, s := range c.ResourceSyncers(context.Background()) {
+			got[s.ResourceType(context.Background()).GetId()] = true
+		}
+		assert.True(t, got[resourceTypeServicePrincipal.Id], "scope %+v", scope)
+		assert.True(t, got[resourceTypeIdentityProvider.Id], "scope %+v", scope)
+	}
+}
+
+func TestServicePrincipalProfileUsesServicePrefix(t *testing.T) {
+	rv, _, err := servicePrincipalResources([]serviceRef{{id: "service:lambda.amazonaws.com", name: "lambda.amazonaws.com"}})
+	require.NoError(t, err)
+	require.Len(t, rv, 1)
+	profile := rv[0].GetProfile().AsMap()
+	assert.Equal(t, "lambda", profile["aws_service_prefix"])
+	assert.Equal(t, "lambda.amazonaws.com", profile["aws_service_principal"])
+	assert.NotContains(t, profile, "service_name")
+}
