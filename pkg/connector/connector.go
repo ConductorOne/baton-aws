@@ -88,6 +88,9 @@ type AWS struct {
 	_callingConfig          map[string]awsSdk.Config
 	_callingConfigError     map[string]error
 
+	_callerIdentityMtx sync.Mutex
+	_callerIdentity    *sts.GetCallerIdentityOutput
+
 	_identityInstancesCacheMtx sync.Mutex
 	_identityInstancesCacheErr error
 	_identityInstancesCache    []*awsSsoAdminTypes.InstanceMetadata
@@ -107,6 +110,11 @@ type AWS struct {
 	// See accountResourceType.List.
 	willSyncOrganization       bool
 	willSyncOrganizationalUnit bool
+	// willSyncAccountIAM reports whether this run's resource-type filter includes
+	// account_iam. account_iam is only emitted when, in addition, cross-account
+	// IAM sync is active (shouldSyncCrossAccountIAM), so callers check both
+	// before naming it as a parent.
+	willSyncAccountIAM bool
 
 	syncSecrets              bool
 	syncSSOUserLastLogin     bool
@@ -114,6 +122,8 @@ type AWS struct {
 	syncOnlyAttachedPolicies bool
 	syncIAMPolicyGrants      bool
 	syncResourceTags         bool
+	syncS3Buckets            bool
+	partition                string
 
 	accountProvisioningTarget string
 }
@@ -132,6 +142,30 @@ func (o *AWS) getIAMClient(ctx context.Context) (*iam.Client, error) {
 		return nil, err
 	}
 	return iam.NewFromConfig(callingConfig), nil
+}
+
+// callerIdentity returns the connector's own identity, resolved once per process:
+// the calling role does not change while the connector runs. A failure is not
+// cached. Metadata deliberately calls STS itself, to validate the credentials.
+func (o *AWS) callerIdentity(ctx context.Context) (*sts.GetCallerIdentityOutput, error) {
+	o._callerIdentityMtx.Lock()
+	defer o._callerIdentityMtx.Unlock()
+	if o._callerIdentity != nil {
+		return o._callerIdentity, nil
+	}
+	stsClient, err := o.getSTSClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
+	}
+	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return nil, wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
+	}
+	if awsSdk.ToString(identity.Account) == "" {
+		return nil, fmt.Errorf("baton-aws: sts.GetCallerIdentity returned no account id")
+	}
+	o._callerIdentity = identity
+	return identity, nil
 }
 
 func (o *AWS) getSTSClient(ctx context.Context) (*sts.Client, error) {
@@ -327,6 +361,15 @@ func validatePartitionConsistency(awsc *cfg.Aws, rolePartition string) error {
 	return nil
 }
 
+// willSyncS3Buckets reports whether s3_bucket is part of this run. The syncer is
+// always registered; s3_bucket is OptInRequired, so C1 decides whether to include
+// it. This only controls what must not be announced when the type is filtered out
+// (for example the account_iam child type). A nil opts or no filter means every
+// type syncs, matching ConnectorOpts.WillSyncResourceType.
+func willSyncS3Buckets(connectorOpts *cli.ConnectorOpts) bool {
+	return connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeS3Bucket.Id)
+}
+
 func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (connectorbuilder.ConnectorBuilderV2, []connectorbuilder.Opt, error) {
 	l := ctxzap.Extract(ctx)
 
@@ -334,9 +377,11 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// ConnectorOpts at all), matching ConnectorOpts.WillSyncResourceType's own default.
 	willSyncOrganization := true
 	willSyncOrganizationalUnit := true
+	willSyncAccountIAM := true
 	if connectorOpts != nil {
 		willSyncOrganization = connectorOpts.WillSyncResourceType(resourceTypeOrganization.Id)
 		willSyncOrganizationalUnit = connectorOpts.WillSyncResourceType(resourceTypeOrganizationalUnit.Id)
+		willSyncAccountIAM = connectorOpts.WillSyncResourceType(resourceTypeAccountIam.Id)
 	}
 
 	// syncIAMPolicyGrants gates the cross-type iam_policy grants that iamUser, role,
@@ -345,6 +390,8 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// those grants is invalid/wasteful. A nil opts (e.g. capabilities generation or
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
+
+	syncS3Buckets := willSyncS3Buckets(connectorOpts)
 
 	err := field.Validate(cfg.Config, awsc)
 	if err != nil {
@@ -416,11 +463,14 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		syncOnlyAttachedPolicies: config.SyncOnlyAttachedPolicies,
 		syncIAMPolicyGrants:      syncIAMPolicyGrants,
 		syncResourceTags:         config.SyncResourceTags,
+		syncS3Buckets:            syncS3Buckets,
+		partition:                config.partition(),
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
 
 		willSyncOrganization:       willSyncOrganization,
 		willSyncOrganizationalUnit: willSyncOrganizationalUnit,
+		willSyncAccountIAM:         willSyncAccountIAM,
 	}
 
 	rv.awsClientFactory = NewAWSClientFactory(config, rv, httpClient)
@@ -601,7 +651,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	}
 
 	if c.shouldSyncCrossAccountIAM() {
-		rs = append(rs, accountIAMBuilder(c.orgClient, c.awsClientFactory, c, c.syncSecrets))
+		rs = append(rs, accountIAMBuilder(c.orgClient, c.awsClientFactory, c, c.syncSecrets, c.syncS3Buckets))
 	}
 
 	if c.orgsEnabled && c.ssoEnabled {
@@ -625,6 +675,16 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		l.Debug("syncSecrets. creating secretBuilder")
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
+
+	l.Debug("creating s3BucketBuilder")
+	buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
+	// The calling account's buckets hang off its account_iam resource whenever
+	// that resource is emitted, so a review can be scoped to one account by
+	// hierarchy for every account, not only for member accounts. Without it
+	// (single-account mode, or account_iam filtered out of this run) they stay
+	// top level rather than pointing at a parent that does not exist.
+	buckets.parentCallingAccount = c.shouldSyncCrossAccountIAM() && c.willSyncAccountIAM
+	rs = append(rs, buckets)
 	return rs
 }
 
@@ -659,8 +719,9 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		permissionSetAssignmentBuilder(accountBuilder(nil, "", nil, nil, "", nil, HierarchySyncFlags{Organization: true, OrganizationalUnit: true}, true)),
 		organizationBuilder(nil),
 		organizationalUnitBuilder(nil),
-		accountIAMBuilder(nil, nil, nil, true),
+		accountIAMBuilder(nil, nil, nil, true, true),
 		secretBuilder(nil, nil),
+		s3BucketBuilder(nil, ""),
 	}
 }
 
