@@ -324,7 +324,10 @@ var (
 	resourceTypeS3Bucket = &v2.ResourceType{
 		Id:          "s3_bucket",
 		DisplayName: "S3 Bucket",
+		// No entitlements or grants yet: skip the per-bucket no-op calls. Phase 2 (CXH-4235)
+		// replaces this with SkipEntitlements plus a static write entitlement.
 		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
 			capabilityPermissions(
 				"s3:ListAllMyBuckets",
 				"s3:GetBucketPolicy",
