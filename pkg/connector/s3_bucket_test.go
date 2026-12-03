@@ -18,6 +18,8 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/annotations"
+	"github.com/conductorone/baton-sdk/pkg/cli"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
@@ -415,6 +417,26 @@ func TestS3BucketRegisteredInCapabilities(t *testing.T) {
 		}
 	}
 	require.True(t, found)
+}
+
+func TestS3BucketTypeIsOptInRequired(t *testing.T) {
+	for _, syncer := range DefaultCapabilitiesBuilder().ResourceSyncers(context.Background()) {
+		rt := syncer.ResourceType(context.Background())
+		if rt.GetId() != resourceTypeS3Bucket.Id {
+			continue
+		}
+		ann := annotations.Annotations(rt.GetAnnotations())
+		require.True(t, ann.Contains(&v2.OptInRequired{}))
+		return
+	}
+	t.Fatal("s3_bucket not advertised in capabilities")
+}
+
+func TestShouldSyncS3Buckets(t *testing.T) {
+	require.False(t, shouldSyncS3Buckets(nil), "nil opts")
+	require.False(t, shouldSyncS3Buckets(&cli.ConnectorOpts{}), "no filter must not opt in")
+	require.False(t, shouldSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}))
+	require.True(t, shouldSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}))
 }
 
 // GetS3Client must assume a member account's role once and reuse those

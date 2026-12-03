@@ -60,7 +60,6 @@ type Config struct {
 	SyncIAMUserConsoleAccess        bool
 	SyncOnlyAttachedPolicies        bool
 	SyncResourceTags                bool
-	SyncS3Buckets                   bool
 
 	AccountProvisioningTarget string
 }
@@ -362,6 +361,16 @@ func validatePartitionConsistency(awsc *cfg.Aws, rolePartition string) error {
 	return nil
 }
 
+// shouldSyncS3Buckets reports whether s3_bucket is synced in this run. s3_bucket is
+// OptInRequired. C1 honors that: it sends an explicit resource-type filter that
+// includes s3_bucket only when the admin opts in. The SDK syncs every type when no
+// filter is given, so without the explicit-filter check a local or self-hosted run
+// with no filter would start calling S3 and fail without s3:ListAllMyBuckets.
+func shouldSyncS3Buckets(connectorOpts *cli.ConnectorOpts) bool {
+	return connectorOpts != nil && connectorOpts.SyncFilterIsExplicit() &&
+		connectorOpts.WillSyncResourceType(resourceTypeS3Bucket.Id)
+}
+
 func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (connectorbuilder.ConnectorBuilderV2, []connectorbuilder.Opt, error) {
 	l := ctxzap.Extract(ctx)
 
@@ -382,6 +391,8 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// those grants is invalid/wasteful. A nil opts (e.g. capabilities generation or
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
+
+	syncS3Buckets := shouldSyncS3Buckets(connectorOpts)
 
 	err := field.Validate(cfg.Config, awsc)
 	if err != nil {
@@ -411,7 +422,6 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		SyncIAMUserConsoleAccess:        awsc.SyncIamUserConsoleAccess,
 		SyncOnlyAttachedPolicies:        awsc.SyncOnlyAttachedPolicies,
 		SyncResourceTags:                awsc.SyncResourceTags,
-		SyncS3Buckets:                   awsc.SyncS3Buckets,
 		AccountProvisioningTarget:       awsc.CreateAccountResourceType,
 	}
 	if config.AccountProvisioningTarget == "" {
@@ -454,7 +464,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		syncOnlyAttachedPolicies: config.SyncOnlyAttachedPolicies,
 		syncIAMPolicyGrants:      syncIAMPolicyGrants,
 		syncResourceTags:         config.SyncResourceTags,
-		syncS3Buckets:            config.SyncS3Buckets,
+		syncS3Buckets:            syncS3Buckets,
 		partition:                config.partition(),
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,

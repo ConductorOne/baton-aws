@@ -318,8 +318,8 @@ var (
 		)),
 	}
 
-	// resourceTypeS3Bucket is an S3 general purpose bucket, synced only when
-	// sync-s3-buckets is enabled. Its id is the bucket ARN. It carries no
+	// resourceTypeS3Bucket is an S3 general purpose bucket, OptInRequired, so it is synced
+	// only when the resource-type filter explicitly includes it. Its id is the bucket ARN. It carries no
 	// entitlements yet; the bucket policy document is on the profile.
 	resourceTypeS3Bucket = &v2.ResourceType{
 		Id:          "s3_bucket",
@@ -328,6 +328,7 @@ var (
 		// replaces this with SkipEntitlements plus a static write entitlement.
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
 			capabilityPermissions(
 				"s3:ListAllMyBuckets",
 				"s3:GetBucketPolicy",
