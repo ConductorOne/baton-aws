@@ -369,7 +369,7 @@ func TestTrustScanAccessDeniedMemoIsReusedOnLaterPages(t *testing.T) {
 }
 
 func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
-	for _, scope := range []trustGrantScope{{}, {servicePrincipals: true}, {identityProviders: true}, allTrustGrants} {
+	for _, scope := range []trustGrantScope{{}, {servicePrincipals: true}, {identityProviders: true}, {accountPrincipals: true}, allTrustGrants} {
 		c := &AWS{iamClient: &iam.Client{}, trustGrantScope: scope}
 		got := map[string]bool{}
 		for _, s := range c.ResourceSyncers(context.Background()) {
@@ -377,6 +377,7 @@ func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
 		}
 		assert.True(t, got[resourceTypeServicePrincipal.Id], "scope %+v", scope)
 		assert.True(t, got[resourceTypeIdentityProvider.Id], "scope %+v", scope)
+		assert.True(t, got[resourceTypeAccountPrincipal.Id], "scope %+v", scope)
 	}
 }
 

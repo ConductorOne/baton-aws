@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sort"
 	"testing"
@@ -409,4 +410,14 @@ type countingOrgs struct{ calls int }
 func (c *countingOrgs) ListAccounts(context.Context, *awsOrgs.ListAccountsInput, ...func(*awsOrgs.Options)) (*awsOrgs.ListAccountsOutput, error) {
 	c.calls++
 	return &awsOrgs.ListAccountsOutput{}, nil
+}
+
+func TestScanAccountPrincipalsAssumeErrorFailsThePage(t *testing.T) {
+	clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", rootARN(testPeerAcct)))}
+	h := newScanHarness(testRoleAcct, true, true, nil, clients)
+	h.src.orgs = &namedOrgs{accounts: map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}}
+	h.src.needOwnAccount = true
+	h.assumeErr[testPeerAcct] = errors.New("connection reset")
+	_, _, err := h.src.page(context.Background(), nil, "s1", "")
+	require.Error(t, err, "an assume error that is not AccessDenied must not hide the account")
 }
