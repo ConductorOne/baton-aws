@@ -361,14 +361,13 @@ func validatePartitionConsistency(awsc *cfg.Aws, rolePartition string) error {
 	return nil
 }
 
-// shouldSyncS3Buckets reports whether s3_bucket is synced in this run. s3_bucket is
-// OptInRequired. C1 honors that: it sends an explicit resource-type filter that
-// includes s3_bucket only when the admin opts in. The SDK syncs every type when no
-// filter is given, so without the explicit-filter check a local or self-hosted run
-// with no filter would start calling S3 and fail without s3:ListAllMyBuckets.
-func shouldSyncS3Buckets(connectorOpts *cli.ConnectorOpts) bool {
-	return connectorOpts != nil && connectorOpts.SyncFilterIsExplicit() &&
-		connectorOpts.WillSyncResourceType(resourceTypeS3Bucket.Id)
+// willSyncS3Buckets reports whether s3_bucket is part of this run. The syncer is
+// always registered; s3_bucket is OptInRequired, so C1 decides whether to include
+// it. This only controls what must not be announced when the type is filtered out
+// (for example the account_iam child type). A nil opts or no filter means every
+// type syncs, matching ConnectorOpts.WillSyncResourceType.
+func willSyncS3Buckets(connectorOpts *cli.ConnectorOpts) bool {
+	return connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeS3Bucket.Id)
 }
 
 func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (connectorbuilder.ConnectorBuilderV2, []connectorbuilder.Opt, error) {
@@ -392,7 +391,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
 
-	syncS3Buckets := shouldSyncS3Buckets(connectorOpts)
+	syncS3Buckets := willSyncS3Buckets(connectorOpts)
 
 	err := field.Validate(cfg.Config, awsc)
 	if err != nil {
@@ -677,17 +676,15 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
 
-	if c.syncS3Buckets {
-		l.Debug("syncS3Buckets. creating s3BucketBuilder")
-		buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
-		// The calling account's buckets hang off its account_iam resource whenever
-		// that resource is emitted, so a review can be scoped to one account by
-		// hierarchy for every account, not only for member accounts. Without it
-		// (single-account mode, or account_iam filtered out of this run) they stay
-		// top level rather than pointing at a parent that does not exist.
-		buckets.parentCallingAccount = c.shouldSyncCrossAccountIAM() && c.willSyncAccountIAM
-		rs = append(rs, buckets)
-	}
+	l.Debug("creating s3BucketBuilder")
+	buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
+	// The calling account's buckets hang off its account_iam resource whenever
+	// that resource is emitted, so a review can be scoped to one account by
+	// hierarchy for every account, not only for member accounts. Without it
+	// (single-account mode, or account_iam filtered out of this run) they stay
+	// top level rather than pointing at a parent that does not exist.
+	buckets.parentCallingAccount = c.shouldSyncCrossAccountIAM() && c.willSyncAccountIAM
+	rs = append(rs, buckets)
 	return rs
 }
 

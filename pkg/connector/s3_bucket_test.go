@@ -361,9 +361,9 @@ func TestS3BucketARNUsesPartition(t *testing.T) {
 	require.Equal(t, "arn:aws-us-gov:s3:::b", s3BucketARN("aws-us-gov", "b"))
 }
 
-// The bucket syncer and its account_iam child annotation must be registered
-// together: a child annotation without the syncer makes the SDK crawl a type
-// nobody lists, and a syncer without the annotation never reaches member accounts.
+// The bucket syncer is always registered (OptInRequired decides in C1), while the
+// account_iam child annotation follows whether s3_bucket is part of the run: an
+// announced child type that the run filters out would make the SDK crawl it anyway.
 func TestS3BucketChildFollowsRegistration(t *testing.T) {
 	factory := &AWSClientFactory{
 		iamClientMap: map[string]*iam.Client{testMemberAccountID: {}},
@@ -390,7 +390,7 @@ func TestS3BucketChildFollowsRegistration(t *testing.T) {
 				registered = true
 			}
 		}
-		require.Equal(t, enabled, registered)
+		require.True(t, registered, "the s3_bucket syncer is always registered")
 		require.NotNil(t, accountBuilder)
 		member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
 		require.NoError(t, err)
@@ -432,11 +432,63 @@ func TestS3BucketTypeIsOptInRequired(t *testing.T) {
 	t.Fatal("s3_bucket not advertised in capabilities")
 }
 
-func TestShouldSyncS3Buckets(t *testing.T) {
-	require.False(t, shouldSyncS3Buckets(nil), "nil opts")
-	require.False(t, shouldSyncS3Buckets(&cli.ConnectorOpts{}), "no filter must not opt in")
-	require.False(t, shouldSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}))
-	require.True(t, shouldSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}))
+func TestWillSyncS3Buckets(t *testing.T) {
+	require.True(t, willSyncS3Buckets(nil), "nil opts")
+	require.True(t, willSyncS3Buckets(&cli.ConnectorOpts{}), "no filter syncs every type")
+	require.False(t, willSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}), "filter without s3_bucket")
+	require.True(t, willSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}))
+}
+
+// Whatever the filter says, New registers the s3_bucket syncer and only the
+// account_iam child announcement follows the filter.
+func TestNewAlwaysRegistersS3BucketSyncer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *cli.ConnectorOpts
+		want bool
+	}{
+		{name: "nil opts", opts: nil, want: true},
+		{name: "no filter", opts: &cli.ConnectorOpts{}, want: true},
+		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}, want: false},
+		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"s3_bucket"}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connector := &AWS{
+				syncS3Buckets:    willSyncS3Buckets(tc.opts),
+				partition:        "aws",
+				globalRegion:     "us-east-1",
+				iamClient:        &iam.Client{},
+				awsClientFactory: &AWSClientFactory{},
+			}
+			registered := false
+			for _, syncer := range connector.ResourceSyncers(context.Background()) {
+				if syncer.ResourceType(context.Background()).GetId() == resourceTypeS3Bucket.Id {
+					registered = true
+				}
+			}
+			require.True(t, registered)
+			require.Equal(t, tc.want, connector.syncS3Buckets)
+		})
+	}
+}
+
+// A ListBuckets entry with no name is skipped; the rest of the page syncs.
+func TestS3BucketListSkipsUnnamedBucket(t *testing.T) {
+	fake := &fakeS3{
+		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{
+			{},
+			bucket("named", "us-east-1"),
+			{Name: awsSdk.String("")},
+		}}},
+		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"named": policyOK(`{}`)},
+	}
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+
+	resources, next, err := listS3Buckets(t, b, nil, "")
+	require.NoError(t, err)
+	require.Empty(t, next)
+	require.Len(t, resources, 1)
+	require.Contains(t, resources[0].GetId().GetResource(), ":::named")
 }
 
 // GetS3Client must assume a member account's role once and reuse those

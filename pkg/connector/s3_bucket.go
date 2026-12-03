@@ -160,13 +160,19 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: s3.ListBuckets failed for account %s: %w", accountID, err))
 	}
 
+	// An entry without a name cannot be addressed or given an ARN, so it is
+	// skipped rather than failing the page.
+	buckets := make([]s3Types.Bucket, 0, len(resp.Buckets))
 	for _, bucket := range resp.Buckets {
 		if awsSdk.ToString(bucket.Name) == "" {
-			return nil, nil, fmt.Errorf("baton-aws: s3.ListBuckets returned a bucket with no name for account %s", accountID)
+			ctxzap.Extract(ctx).Debug("baton-aws: skipping s3.ListBuckets entry with no name",
+				zap.String("account_id", accountID))
+			continue
 		}
+		buckets = append(buckets, bucket)
 	}
 
-	rv, err := o.bucketResources(ctx, scope, resp.Buckets)
+	rv, err := o.bucketResources(ctx, scope, buckets)
 	if err != nil {
 		return nil, nil, err
 	}

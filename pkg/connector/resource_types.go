@@ -318,14 +318,13 @@ var (
 		)),
 	}
 
-	// resourceTypeS3Bucket is an S3 general purpose bucket, OptInRequired, so it is synced
-	// only when the resource-type filter explicitly includes it. Its id is the bucket ARN. It carries no
-	// entitlements yet; the bucket policy document is on the profile.
+	// resourceTypeS3Bucket is an S3 general purpose bucket. It is OptInRequired, so C1
+	// syncs it only when the admin opts in. Its id is the bucket ARN. It carries no
+	// entitlements or grants; the bucket policy document is on the profile.
 	resourceTypeS3Bucket = &v2.ResourceType{
 		Id:          "s3_bucket",
 		DisplayName: "S3 Bucket",
-		// No entitlements or grants yet: skip the per-bucket no-op calls. Phase 2 (CXH-4235)
-		// replaces this with SkipEntitlements plus a static write entitlement.
+		// Buckets have no entitlements or grants, so skip the per-bucket calls.
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
 			&v2.OptInRequired{},
