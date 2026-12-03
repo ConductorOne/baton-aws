@@ -19,6 +19,7 @@ var roleAssignmentGrantableTo = []*v2.ResourceType{
 	resourceTypeSSOUser,
 	resourceTypeServicePrincipal,
 	resourceTypeIdentityProvider,
+	resourceTypeAccountPrincipal,
 }
 
 // trustGrantScope says which opt-in principal types the current sync emits. A
@@ -26,10 +27,11 @@ var roleAssignmentGrantableTo = []*v2.ResourceType{
 type trustGrantScope struct {
 	servicePrincipals bool
 	identityProviders bool
+	accountPrincipals bool
 }
 
 // allTrustGrants is the scope in which every opt-in principal type syncs.
-var allTrustGrants = trustGrantScope{servicePrincipals: true, identityProviders: true}
+var allTrustGrants = trustGrantScope{servicePrincipals: true, identityProviders: true, accountPrincipals: true}
 
 // principalRef names the resource that a trust principal maps to.
 type principalRef struct {
@@ -38,9 +40,18 @@ type principalRef struct {
 }
 
 // classifyTrustPrincipals maps the AWS principals that can use sts:AssumeRole to
-// principal refs. Role and user ARNs in any account give a ref.
+// principal refs. Role and user ARNs in any account give a ref. When
+// accountPrincipals is true, an account root ARN and a bare account ID give an
+// account_principal ref, and the two forms of one account give one ref. A bare
+// ID gets rolePartition. When it is false, they are counted as unsupported.
+// baton-aws supports the aws and aws-cn partitions. A trust policy can name an
+// account as arn:<partition>:iam::<acct>:root or as a bare <acct>. Both forms
+// must give the same ID. The bare form has no partition, so it takes the
+// partition of the role ARN. A role is always in the partition of the
+// connector, so this value is the same for all roles of a sync. It stays a
+// parameter, so the result depends only on the role ARN.
 // Every other principal is counted by reason. A ref appears once.
-func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
+func classifyTrustPrincipals(tp trustPrincipals, rolePartition string, accountPrincipals bool) ([]principalRef, skipCounts) {
 	var (
 		refs  []principalRef
 		skips skipCounts
@@ -54,6 +65,16 @@ func classifyTrustPrincipals(tp trustPrincipals) ([]principalRef, skipCounts) {
 		case strings.Contains(p, "*"):
 			skips.Wildcard++
 			continue
+		}
+		if accountPrincipals {
+			if ref, ok := accountPrincipalID(p, rolePartition); ok {
+				key := resourceTypeAccountPrincipal.Id + "|" + ref.id
+				if !seen[key] {
+					seen[key] = true
+					refs = append(refs, principalRef{resourceType: resourceTypeAccountPrincipal, id: ref.id})
+				}
+				continue
+			}
 		}
 		resourceType, id, ok := detectPrincipalResource(p)
 		if !ok {
@@ -82,7 +103,7 @@ func grantsForTrust(role *v2.Resource, tp trustPrincipals, scope trustGrantScope
 type newPrincipalID func(*v2.ResourceType, any) (*v2.ResourceId, error)
 
 func grantsForTrustWith(role *v2.Resource, tp trustPrincipals, scope trustGrantScope, newID newPrincipalID) ([]*v2.Grant, skipCounts) {
-	refs, skips := classifyTrustPrincipals(tp)
+	refs, skips := classifyTrustPrincipals(tp, partitionOfARN(role.GetId().GetResource()), scope.accountPrincipals)
 	if scope.servicePrincipals || scope.identityProviders {
 		services, providers, extra := classifyServiceAndProviders(tp)
 		skips.add(extra)

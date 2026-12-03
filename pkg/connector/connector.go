@@ -354,6 +354,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	trustScope := trustGrantScope{
 		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
 		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
+		accountPrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeAccountPrincipal.Id),
 	}
 
 	err := field.Validate(cfg.Config, awsc)
@@ -637,17 +638,18 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
 
-	// Both types come from one scan of the role trust policies, so they share one
-	// scan source. They register always, so a task that selects them never fails
-	// validation. Both are OptInRequired, but the SDK uses that only for capability
+	// The three types come from one scan of the role trust policies, so they share
+	// one scan source. They register always, so a task that selects them never fails
+	// validation. All three are OptInRequired, but the SDK uses that only for capability
 	// metadata. With no type filter (a CLI run) they sync. Whether they are opt-in
 	// depends on C1 sending an explicit type list, as for organization and
 	// organizational unit. trustGrantScope only skips grant work when a local
-	// --sync-resource-types leaves the types out.
+	// --sync-resource-types leaves a type out.
 	scan := newTrustScanSource(c)
 	rs = append(rs,
 		servicePrincipalBuilder(scan),
 		identityProviderBuilder(scan),
+		accountPrincipalBuilder(scan),
 	)
 	return rs
 }
@@ -687,6 +689,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		secretBuilder(nil, nil),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
+		accountPrincipalBuilder(nil),
 	}
 }
 
