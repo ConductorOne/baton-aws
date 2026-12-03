@@ -731,3 +731,36 @@ func TestCanonicalPolicyJSON(t *testing.T) {
 	require.Equal(t, `{"a":1}]`, canonicalPolicyJSON(`{"a":1}]`))
 	require.Equal(t, `{"a":1} {"b":2}`, canonicalPolicyJSON(`{"a":1} {"b":2}`))
 }
+
+func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
+	scope := bucketScope{partition: "aws", accountID: testCallingAccountID}
+	policies := map[string]bucketPolicyResult{
+		"open": {status: s3BucketPolicyStatusPresent, region: "us-east-1",
+			document: `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::open/*"}]}`},
+		"none":        {status: s3BucketPolicyStatusNone, region: "us-east-1"},
+		"unavailable": {status: s3BucketPolicyStatusUnavailable, region: "us-east-1"},
+	}
+	want := map[string]any{"open": "true", "none": "false"}
+
+	// Flag on: key present as a string for present/none, omitted for unavailable.
+	on := s3BucketBuilder(nil, "us-east-1")
+	on.enableGrants(&s3GrantsLoader{})
+	for name, pol := range policies {
+		r, err := on.bucketResource(scope, name, nil, pol)
+		require.NoError(t, err)
+		v, ok := profileOf(t, r)[s3BucketAnyPrincipalWriteProfileField]
+		if name == "unavailable" {
+			require.False(t, ok)
+			continue
+		}
+		require.Equal(t, want[name], v)
+	}
+
+	// Flag off: profile unchanged.
+	off := s3BucketBuilder(nil, "us-east-1")
+	for name, pol := range policies {
+		r, err := off.bucketResource(scope, name, nil, pol)
+		require.NoError(t, err)
+		require.NotContains(t, profileOf(t, r), s3BucketAnyPrincipalWriteProfileField)
+	}
+}

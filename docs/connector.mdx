@@ -245,6 +245,8 @@ How the connector decides, per account, once per sync:
 * Only principals in the bucket's own account are evaluated. A bucket in another account than a principal never grants it.
 * A bucket whose policy cannot be read (`bucket_policy_status` is `unavailable`, visible on the bucket) is evaluated with identity policies only: grants that only the bucket policy gives are missed, and its `Deny` statements are not applied. IAM permission errors still fail the sync. Grant `s3:GetBucketPolicy` in every synced account to avoid this.
 * Grants are only emitted to principal types (IAM users, roles, groups) that the run syncs.
+* With this setting on, every bucket whose `bucket_policy_status` is `present` or `none` also gets the profile key `bucket_policy_allows_any_principal_write`, a string that is `"true"` or `"false"` (omitted when the status is `unavailable`). It is `"true"` when the bucket policy alone, for a principal matching `"*"` or `{"AWS": "*"}`, allows `s3:PutObject` or `s3:DeleteObject` on at least one object key, after subtracting the unconditional `Deny` statements of the same policy that apply to `*`. Conditional Allows count. A `"*"` Allow does not create a grant per principal, so use this key to find buckets open to any principal, for example by filtering a campaign on it.
+* Known gaps, all over-reports: a `Deny` with `NotPrincipal` is not applied; an `Allow` that names an STS session ARN (`assumed-role/R/s`) does not grant the role `R`; an `Allow` with `NotPrincipal` never counts; policy `Version` `2008-10-17` and the `${*}`, `${?}`, and `${$}` escapes are treated as policy variables.
 * Role grants expand through the role's `assignment` entitlement. Group grants are not expanded, because group members are evaluated individually.
 
 It needs these permissions in **every** synced account, in addition to the S3 permissions above:
@@ -558,6 +560,7 @@ Next, you will create an inline policy to define the specific data this role can
 
     * s3:ListAllMyBuckets: Allows C1 to list the general purpose buckets in each account.
     * s3:GetBucketPolicy: Allows C1 to read each bucket's policy document.
+    * iam:GetAccountAuthorizationDetails, iam:GetPolicy, and iam:GetPolicyVersion: Needed only when **Sync S3 Bucket Grants** (`BATON_SYNC_S3_BUCKET_GRANTS`) is enabled, in every synced account. See [S3 bucket write grants](#s3-bucket-write-grants).
 
     **Optional: AWS Organizations Support** Include these permissions if you enable the "Enable support for AWS Organizations" checkbox in the C1 UI.
 
@@ -897,6 +900,7 @@ The permissions policy below is broken into several sections to align with these
 	- `iam:GetLoginProfile` is only needed when **Sync IAM User Console Access** is enabled. It lets C1 report whether an IAM user has a console password.
 	- `organizations:ListTagsForResource`, `iam:ListUserTags` and `iam:ListRoleTags` are only needed when **Sync Resource Tags** is enabled. They let C1 read the tags on each account, IAM user and IAM role. None of the `List*` calls return tags, so these are the only source. If the setting is on and a permission is missing, the sync fails rather than silently omitting tags.
 	- `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` are only needed when the **S3 Bucket** resource type is synced, in every account the connector syncs, including each member account's assumed role. See [S3 buckets](#s3-buckets).
+	- `iam:GetAccountAuthorizationDetails`, `iam:GetPolicy` and `iam:GetPolicyVersion` are only needed when **Sync S3 Bucket Grants** is enabled, in every synced account. See [S3 bucket write grants](#s3-bucket-write-grants).
     </Step>
     <Step>
     Click **Review Policy**.
@@ -1070,6 +1074,10 @@ stringData:
   # Optional: Publish AWS resource tags as the aws_tags profile field
   # Requires organizations:ListTagsForResource, iam:ListUserTags, iam:ListRoleTags
   BATON_SYNC_RESOURCE_TAGS: true
+
+  # Optional: Sync S3 buckets with their bucket policy documents
+  # Requires s3:ListAllMyBuckets and s3:GetBucketPolicy in every synced account
+  BATON_SYNC_S3_BUCKETS: "true"
 
   # Optional: Choose which AWS user type C1 should create when provisioning accounts.
   # "iam_user" (default) creates IAM users. "sso_user" creates AWS Identity Center

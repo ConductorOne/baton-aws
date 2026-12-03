@@ -830,3 +830,56 @@ func (i Identity) canDo(b Bucket, action string) (bool, bool) {
 	}
 	return false, false
 }
+
+// AnyPrincipalCanWrite reports whether the bucket policy alone allows a principal
+// matching "*" or {"AWS": "*"} to s3:PutObject or s3:DeleteObject on at least one
+// object key of the bucket, after subtracting the unconditional Deny statements
+// of the same policy that apply to "*". Conditional Allows count, like the
+// per-identity evaluation. Identity policies, boundaries and every other
+// control are not considered. Statements with NotPrincipal never count as Allow
+// and a Deny with NotPrincipal is not applied.
+func AnyPrincipalCanWrite(doc *Document, partition, bucket string) (bool, error) {
+	if doc == nil {
+		return false, nil
+	}
+	if bucket == "" {
+		return false, errors.New("baton-aws: bucket name is required")
+	}
+	b := Bucket{Partition: partition, Name: bucket}
+	prefix := b.objectPrefix()
+	for _, action := range writeActions {
+		var allow, deny []keySet
+		for _, st := range doc.Statements {
+			if !st.actionApplies(action) || !st.Principal.Present || st.Principal.NotPrincipal || !st.Principal.Any {
+				continue
+			}
+			if st.Allow {
+				if st.HasCondition && !ConditionalAllowCounts {
+					continue
+				}
+			} else if st.HasCondition {
+				continue
+			}
+			ks, ok := st.keySet()
+			if !ok {
+				continue
+			}
+			if ks, ok = ks.relevantTo(prefix); !ok {
+				continue
+			}
+			if st.Allow {
+				allow = append(allow, ks)
+			} else {
+				deny = append(deny, ks)
+			}
+		}
+		if len(allow) == 0 {
+			continue
+		}
+		q := keyQuery{prefix: prefix, forbid: deny, require: [][]keySet{allow}}
+		if found, _ := q.search(); found {
+			return true, nil
+		}
+	}
+	return false, nil
+}

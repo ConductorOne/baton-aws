@@ -245,3 +245,29 @@ func BenchmarkEvaluateWriteObjects(b *testing.B) {
 		_ = id.EvaluateWriteObjects(bk)
 	}
 }
+
+func TestAnyPrincipalCanWrite(t *testing.T) {
+	star := func(effect, action, resource, extra string) string {
+		return `{"Effect":"` + effect + `","Principal":"*","Action":` + action + `,"Resource":` + resource + extra + `}`
+	}
+	const objs = `"arn:aws:s3:::b/*"`
+	tests := []struct {
+		name string
+		doc  string
+		want bool
+	}{
+		{"allow star put", policy(star("Allow", `"s3:PutObject"`, objs, "")), true},
+		{"allow star with deny star", policy(star("Allow", `"s3:PutObject"`, objs, ""), star("Deny", `"s3:PutObject"`, objs, "")), false},
+		{"allow AWS star with condition", policy(`{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:DeleteObject","Resource":` + objs +
+			`,"Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-1"}}}`), true},
+		{"exact ARN principals only", policy(`{"Effect":"Allow","Principal":{"AWS":"` + testRole + `"},"Action":"s3:PutObject","Resource":` + objs + `}`), false},
+		{"service principal", policy(`{"Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":"s3:PutObject","Resource":` + objs + `}`), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := AnyPrincipalCanWrite(mustDoc(t, tt.doc), "aws", "b")
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
