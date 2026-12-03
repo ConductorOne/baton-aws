@@ -96,6 +96,11 @@ type s3BucketResourceType struct {
 	// parentCallingAccount makes the calling account's buckets children of
 	// its account_iam resource. Only set when that resource is emitted.
 	parentCallingAccount bool
+
+	// writeEntitlement is set when the static write entitlement is declared.
+	writeEntitlement bool
+	// grants is set when sync-s3-bucket-grants is on; see s3_bucket_grants.go.
+	grants *s3GrantsLoader
 }
 
 func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
@@ -428,8 +433,8 @@ func (o *s3BucketResourceType) Entitlements(_ context.Context, _ *v2.Resource, _
 	return nil, nil, nil
 }
 
-func (o *s3BucketResourceType) Grants(_ context.Context, _ *v2.Resource, _ resourceSdk.SyncOpAttrs) ([]*v2.Grant, *resourceSdk.SyncOpResults, error) {
-	return nil, nil, nil
+func (o *s3BucketResourceType) Grants(ctx context.Context, resource *v2.Resource, opts resourceSdk.SyncOpAttrs) ([]*v2.Grant, *resourceSdk.SyncOpResults, error) {
+	return o.bucketGrants(ctx, resource, opts)
 }
 
 // S3 models few of its errors as types (NoSuchBucketPolicy is not one), so these
