@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3Types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
@@ -39,6 +41,9 @@ const (
 	s3BucketRegionProfileField         = "aws_region"
 	s3BucketPolicyStatusProfileField   = "bucket_policy_status"
 	s3BucketPolicyDocumentProfileField = "policy_document"
+	// s3BucketAnyPrincipalWriteProfileField is only set when sync-s3-bucket-grants
+	// is on, as the string "true" or "false" so campaigns can filter on it.
+	s3BucketAnyPrincipalWriteProfileField = "bucket_policy_allows_any_principal_write"
 
 	// bucket_policy_status separates "this bucket has no policy" from "the
 	// connector could not read the policy", which would otherwise both arrive as a
@@ -360,6 +365,22 @@ func (o *s3BucketResourceType) bucketResource(
 	}
 	if policy.document != "" {
 		profile[s3BucketPolicyDocumentProfileField] = policy.document
+	}
+	if o.grants != nil {
+		switch policy.status {
+		case s3BucketPolicyStatusNone:
+			profile[s3BucketAnyPrincipalWriteProfileField] = "false"
+		case s3BucketPolicyStatusPresent:
+			doc, err := awspolicy.ParseDocument(policy.document)
+			if err != nil {
+				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
+			}
+			anyWrite, err := awspolicy.AnyPrincipalCanWrite(doc, scope.partition, name)
+			if err != nil {
+				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
+			}
+			profile[s3BucketAnyPrincipalWriteProfileField] = strconv.FormatBool(anyWrite)
+		}
 	}
 
 	opts := []resourceSdk.ResourceOption{

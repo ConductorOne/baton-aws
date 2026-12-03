@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -330,4 +332,22 @@ func TestS3BucketGrantsPrefilterMatchesUnfilteredEvaluation(t *testing.T) {
 		}
 	}
 	require.ElementsMatch(t, want, grantPrincipals(grants))
+}
+
+func TestS3BucketGrantsCarrySlimBucketTarget(t *testing.T) {
+	o := newGrantsSyncer(fixtureIAM())
+	bp := `{"Statement":[{"Sid":"` + strings.Repeat("x", 20*1024) +
+		`","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/named"},` +
+		`"Action":"s3:PutObject","Resource":"arn:aws:s3:::data/*"}]}`
+	res := bucketResource(t, s3BucketPolicyStatusPresent, bp)
+	require.Greater(t, proto.Size(res), 20*1024)
+	grants, _, err := o.Grants(context.Background(), res, resourceSdk.SyncOpAttrs{SyncID: "s1"})
+	require.NoError(t, err)
+	require.NotEmpty(t, grants)
+	for _, g := range grants {
+		require.Less(t, proto.Size(g), 2*1024)
+		require.Equal(t, grantsTest, g.GetEntitlement().GetResource().GetId().GetResource())
+		require.Equal(t, resourceTypeS3Bucket.GetId(), g.GetEntitlement().GetResource().GetId().GetResourceType())
+		require.Nil(t, g.GetEntitlement().GetResource().GetProfile())
+	}
 }

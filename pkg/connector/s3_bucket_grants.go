@@ -136,6 +136,11 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 	}
 
 	l := ctxzap.Extract(ctx)
+	// The grant's entitlement carries only the bucket's identity: the full
+	// resource embeds the profile and policy document, which can push a
+	// ListGrants response past gRPC's 4 MiB limit. The syncer reads only the
+	// entitlement resource's Id (and ParentResourceId for a fallback fetch).
+	target := &v2.Resource{Id: resource.GetId(), ParentResourceId: resource.GetParentResourceId()}
 	var grants []*v2.Grant
 	for _, p := range data.principals {
 		if err := ctx.Err(); err != nil {
@@ -170,7 +175,7 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 				grantOpts = append(grantOpts, grantSdk.WithAnnotation(expansion))
 			}
 		}
-		grants = append(grants, grantSdk.NewGrant(resource, s3WriteEntitlement, principalID, grantOpts...))
+		grants = append(grants, grantSdk.NewGrant(target, s3WriteEntitlement, principalID, grantOpts...))
 	}
 	sort.SliceStable(grants, func(i, j int) bool {
 		a, b := grants[i].GetPrincipal().GetId(), grants[j].GetPrincipal().GetId()
