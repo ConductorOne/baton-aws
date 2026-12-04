@@ -926,9 +926,6 @@
                 "permission": "iam:ListRoles"
               },
               {
-                "permission": "iam:GetRole"
-              },
-              {
                 "permission": "iam:ListAttachedRolePolicies"
               },
               {
@@ -945,9 +942,6 @@
         "permissions": [
           {
             "permission": "iam:ListRoles"
-          },
-          {
-            "permission": "iam:GetRole"
           },
           {
             "permission": "iam:ListAttachedRolePolicies"
