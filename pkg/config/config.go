@@ -152,6 +152,16 @@ var (
 		),
 		field.WithDefaultValue(false),
 	)
+	SyncS3BucketGrants = field.BoolField(
+		"sync-s3-bucket-grants",
+		field.WithDisplayName("Sync S3 Bucket Grants"),
+		field.WithDescription(
+			"Grant IAM users, roles and groups the read-only write entitlement of each S3 bucket when their attached IAM policy text "+
+				"or the bucket policy allows s3:PutObject or s3:DeleteObject on objects in it. This is policy text, not effective access. "+
+				"Applies only when the S3 Bucket resource type is synced. Requires iam:GetAccountAuthorizationDetails, iam:GetPolicy and iam:GetPolicyVersion in every synced account.",
+		),
+		field.WithDefaultValue(false),
+	)
 	GlobalAwsAccountProvisioningTargetField = field.SelectField(
 		"create-account-resource-type",
 		[]string{"iam_user", "sso_user"},
@@ -188,6 +198,7 @@ var Config = field.NewConfiguration(
 		SyncIAMUserConsoleAccess,
 		SyncOnlyAttachedPolicies,
 		SyncResourceTags,
+		SyncS3BucketGrants,
 		GlobalAwsAccountProvisioningTargetField,
 	},
 	field.WithConstraints(

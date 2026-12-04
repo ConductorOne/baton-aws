@@ -60,6 +60,7 @@ type Config struct {
 	SyncIAMUserConsoleAccess        bool
 	SyncOnlyAttachedPolicies        bool
 	SyncResourceTags                bool
+	SyncS3BucketGrants              bool
 
 	AccountProvisioningTarget string
 }
@@ -115,6 +116,9 @@ type AWS struct {
 	// IAM sync is active (shouldSyncCrossAccountIAM), so callers check both
 	// before naming it as a parent.
 	willSyncAccountIAM bool
+	// s3GrantPrincipalTypes is the set of principal types (iam_user, role, group)
+	// this run will sync; s3 bucket grants are only emitted to those. Nil means all.
+	s3GrantPrincipalTypes map[string]bool
 
 	syncSecrets              bool
 	syncSSOUserLastLogin     bool
@@ -123,6 +127,7 @@ type AWS struct {
 	syncIAMPolicyGrants      bool
 	syncResourceTags         bool
 	syncS3Buckets            bool
+	syncS3BucketGrants       bool
 	partition                string
 
 	accountProvisioningTarget string
@@ -378,7 +383,12 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	willSyncOrganization := true
 	willSyncOrganizationalUnit := true
 	willSyncAccountIAM := true
+	var s3GrantPrincipalTypes map[string]bool
 	if connectorOpts != nil {
+		s3GrantPrincipalTypes = map[string]bool{}
+		for _, rt := range []*v2.ResourceType{resourceTypeIAMUser, resourceTypeRole, resourceTypeIAMGroup} {
+			s3GrantPrincipalTypes[rt.Id] = connectorOpts.WillSyncResourceType(rt.Id)
+		}
 		willSyncOrganization = connectorOpts.WillSyncResourceType(resourceTypeOrganization.Id)
 		willSyncOrganizationalUnit = connectorOpts.WillSyncResourceType(resourceTypeOrganizationalUnit.Id)
 		willSyncAccountIAM = connectorOpts.WillSyncResourceType(resourceTypeAccountIam.Id)
@@ -421,6 +431,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		SyncIAMUserConsoleAccess:        awsc.SyncIamUserConsoleAccess,
 		SyncOnlyAttachedPolicies:        awsc.SyncOnlyAttachedPolicies,
 		SyncResourceTags:                awsc.SyncResourceTags,
+		SyncS3BucketGrants:              awsc.SyncS3BucketGrants,
 		AccountProvisioningTarget:       awsc.CreateAccountResourceType,
 	}
 	if config.AccountProvisioningTarget == "" {
@@ -464,6 +475,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		syncIAMPolicyGrants:      syncIAMPolicyGrants,
 		syncResourceTags:         config.SyncResourceTags,
 		syncS3Buckets:            syncS3Buckets,
+		syncS3BucketGrants:       config.SyncS3BucketGrants,
 		partition:                config.partition(),
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
@@ -471,6 +483,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		willSyncOrganization:       willSyncOrganization,
 		willSyncOrganizationalUnit: willSyncOrganizationalUnit,
 		willSyncAccountIAM:         willSyncAccountIAM,
+		s3GrantPrincipalTypes:      s3GrantPrincipalTypes,
 	}
 
 	rv.awsClientFactory = NewAWSClientFactory(config, rv, httpClient)
@@ -677,7 +690,14 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	}
 
 	l.Debug("creating s3BucketBuilder")
-	buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
+	s3Clients := newAWSS3ClientProvider(c, c.awsClientFactory)
+	buckets := s3BucketBuilder(s3Clients, c.s3Region())
+	// The grants flag only applies when s3_bucket is part of this run; with the
+	// type filtered out there is nothing to attach entitlements or grants to.
+	if c.syncS3BucketGrants && c.syncS3Buckets {
+		l.Debug("syncS3BucketGrants. enabling the s3_bucket write entitlement and grants")
+		buckets.enableGrants(newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients, c.s3GrantPrincipalTypes))
+	}
 	// The calling account's buckets hang off its account_iam resource whenever
 	// that resource is emitted, so a review can be scoped to one account by
 	// hierarchy for every account, not only for member accounts. Without it
@@ -721,7 +741,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true, true),
 		secretBuilder(nil, nil),
-		s3BucketBuilder(nil, ""),
+		s3BucketBuilderForCapabilities(),
 	}
 }
 
