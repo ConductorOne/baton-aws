@@ -231,7 +231,7 @@ If S3 refuses `s3:GetBucketPolicy` for a bucket, the bucket is still synced with
 
 ### S3 bucket write grants
 
-Turn on **Sync S3 Bucket Grants** (`--sync-s3-bucket-grants`) to give every synced bucket a `write` entitlement ("Write") and grant it to the IAM users, roles, and groups whose policy text allows `s3:PutObject` or `s3:DeleteObject` on at least one object of the bucket. It is off by default and applies only when the S3 Bucket resource type is synced. With it off, buckets have no entitlements or grants.
+Turn on **Sync S3 Bucket Grants** (`--sync-s3-bucket-grants`) to give every synced bucket a `write` entitlement (slug `write`, named after the bucket, read-only: grants cannot be requested or revoked from C1) and grant it to the IAM users, roles, and groups whose policy text allows `s3:PutObject` or `s3:DeleteObject` on at least one object of the bucket. It is off by default and applies only when the S3 Bucket resource type is synced. With it off, buckets have no entitlements or grants.
 
 The grant means "an attached policy says this principal can write objects here". It is **not** effective access. Not considered: service control policies, resource control policies, session policies, VPC endpoint policies, KMS key policies, ACLs, access points, S3 Block Public Access, and `Condition` blocks.
 

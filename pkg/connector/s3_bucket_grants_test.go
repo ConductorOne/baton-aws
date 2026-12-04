@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -13,7 +14,9 @@ import (
 	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/annotations"
 	"github.com/conductorone/baton-sdk/pkg/cli"
+	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -302,11 +305,68 @@ func TestS3BucketGrantsOnDeclaresWriteEntitlement(t *testing.T) {
 	require.Len(t, ents, 1)
 	require.Equal(t, "write", ents[0].GetSlug())
 	require.Equal(t, v2.Entitlement_PURPOSE_VALUE_PERMISSION, ents[0].GetPurpose())
-	var types []string
-	for _, g := range ents[0].GetGrantableTo() {
-		types = append(types, g.GetId())
+	// Read-only, named after the bucket by the SDK fallback.
+	require.Empty(t, ents[0].GetGrantableTo())
+	require.Empty(t, ents[0].GetDisplayName())
+	require.Empty(t, ents[0].GetDescription())
+
+	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
+	require.NoError(t, err)
+	require.NotEmpty(t, grants)
+	for _, g := range grants {
+		ann := annotations.Annotations(g.GetAnnotations())
+		require.True(t, ann.Contains(&v2.GrantImmutable{}))
 	}
-	require.Equal(t, []string{"iam_user", "role", "group"}, types)
+}
+
+func TestS3BucketGrantsNoPrincipalTypesSkipsIAMLoad(t *testing.T) {
+	api := fixtureIAM()
+	api.err = errors.New("iam must not be called")
+	o := newGrantsSyncer(api)
+	o.grants.principalTypes = map[string]bool{"iam_user": false, "role": false, "group": false}
+	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
+	require.NoError(t, err)
+	require.Empty(t, grants)
+	require.Zero(t, api.calls)
+}
+
+func TestS3BucketGrantsPaging(t *testing.T) {
+	const n = 1234
+	principals := make([]*v2.ResourceId, 0, n)
+	var users []iamTypes.UserDetail
+	for i := 0; i < n; i++ {
+		arnStr := fmt.Sprintf("arn:aws:iam::111111111111:user/u%05d", i)
+		users = append(users, iamTypes.UserDetail{
+			Arn:            awsSdk.String(arnStr),
+			UserPolicyList: []iamTypes.PolicyDetail{inlinePolicy("w", grantsPolicy("Allow", `"s3:PutObject"`, `"*"`))},
+		})
+		principals = append(principals, &v2.ResourceId{ResourceType: "iam_user", Resource: arnStr})
+	}
+	api := &fakeGrantsIAM{pages: []*iam.GetAccountAuthorizationDetailsOutput{{UserDetailList: users}, {}}}
+	o := newGrantsSyncer(api)
+	res := bucketResource(t, s3BucketPolicyStatusNone, "")
+
+	seen := map[string]int{}
+	token, pages := "", 0
+	for {
+		grants, out, err := o.Grants(context.Background(), res, resourceSdk.SyncOpAttrs{SyncID: "s1", PageToken: pagination.Token{Token: token}})
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(grants), s3GrantsPageSize)
+		for _, g := range grants {
+			seen[g.GetPrincipal().GetId().GetResource()]++
+		}
+		pages++
+		token = out.NextPageToken
+		if token == "" {
+			break
+		}
+		require.Len(t, grants, s3GrantsPageSize)
+	}
+	require.Equal(t, 3, pages)
+	require.Len(t, seen, n)
+	for _, p := range principals {
+		require.Equal(t, 1, seen[p.GetResource()])
+	}
 }
 
 func TestS3BucketGrantsMissingGroupFails(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -26,7 +27,8 @@ const (
 	// sync-s3-bucket-grants is on.
 	s3WriteEntitlement = "write"
 
-	s3WriteEntitlementDescription = "Identity or bucket policy allows s3:PutObject or s3:DeleteObject on objects in this bucket (policy text, not effective access)"
+	// s3GrantsPageSize is how many grants one Grants call returns.
+	s3GrantsPageSize = 500
 
 	// s3GrantsManagedPolicyCacheKeyPrefix is deliberately not the key iam_policy
 	// uses: that cache can hold "" for a document it was not allowed to read, and
@@ -82,11 +84,11 @@ func (o *s3BucketResourceType) StaticEntitlements(_ context.Context, _ resourceS
 	}
 	return []*v2.Entitlement{
 		v2.Entitlement_builder{
-			Slug:        s3WriteEntitlement,
-			DisplayName: "Write",
-			Description: s3WriteEntitlementDescription,
-			Purpose:     v2.Entitlement_PURPOSE_VALUE_PERMISSION,
-			GrantableTo: []*v2.ResourceType{resourceTypeIAMUser, resourceTypeRole, resourceTypeIAMGroup},
+			// No DisplayName or Description: the SDK falls back to the bucket's.
+			// No GrantableTo: the grants are read-only (policy text, not access
+			// C1 can request or revoke).
+			Slug:    s3WriteEntitlement,
+			Purpose: v2.Entitlement_PURPOSE_VALUE_PERMISSION,
 		}.Build(),
 	}, nil, nil
 }
@@ -130,6 +132,11 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 		return nil, nil, fmt.Errorf("baton-aws: bucket %s has unknown bucket_policy_status %q, so write grants cannot be computed", bucketName, status)
 	}
 
+	if o.grants.noPrincipalTypes() {
+		// Nothing to grant to: skip the IAM load.
+		return nil, nil, nil
+	}
+
 	data, err := o.grants.policies(ctx, opts, accountID)
 	if err != nil {
 		return nil, nil, err
@@ -141,8 +148,16 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 	// ListGrants response past gRPC's 4 MiB limit. The syncer reads only the
 	// entitlement resource's Id (and ParentResourceId for a fallback fetch).
 	target := &v2.Resource{Id: resource.GetId(), ParentResourceId: resource.GetParentResourceId()}
+	// The page token is the key (type|ARN) of the last principal of the previous
+	// page; principals are sorted by that key, so the next page resumes after it.
+	after := opts.PageToken.Token
 	var grants []*v2.Grant
+	nextToken, lastKey := "", ""
 	for _, p := range data.principals {
+		key := p.resourceType.GetId() + "|" + p.identity.ARN
+		if after != "" && !s3GrantKeyAfter(p.resourceType.GetId(), p.identity.ARN, after) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("baton-aws: s3 bucket grants for %s canceled: %w", bucketName, err)
 		}
@@ -166,7 +181,13 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 		if err != nil {
 			return nil, nil, fmt.Errorf("baton-aws: building principal resource id for %s: %w", p.identity.ARN, err)
 		}
-		var grantOpts []grantSdk.GrantOption
+		if len(grants) == s3GrantsPageSize {
+			// A further grant exists: the page is full and the token is its last key.
+			nextToken = lastKey
+			break
+		}
+		lastKey = key
+		grantOpts := []grantSdk.GrantOption{grantSdk.WithAnnotation(&v2.GrantImmutable{})}
 		// Role grants expand through the role's assignment entitlement, so the
 		// identities that can assume the role show up as having access. Group
 		// members are evaluated one by one, so groups are not expanded.
@@ -177,14 +198,17 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 		}
 		grants = append(grants, grantSdk.NewGrant(target, s3WriteEntitlement, principalID, grantOpts...))
 	}
-	sort.SliceStable(grants, func(i, j int) bool {
-		a, b := grants[i].GetPrincipal().GetId(), grants[j].GetPrincipal().GetId()
-		if a.GetResourceType() != b.GetResourceType() {
-			return a.GetResourceType() < b.GetResourceType()
-		}
-		return a.GetResource() < b.GetResource()
-	})
-	return grants, nil, nil
+	return grants, &resourceSdk.SyncOpResults{NextPageToken: nextToken}, nil
+}
+
+// s3GrantKeyAfter reports whether (resourceType, arn) sorts after the page token
+// key, in the principals' sort order: resource type, then ARN.
+func s3GrantKeyAfter(resourceType, arn, token string) bool {
+	tokenType, tokenARN, _ := strings.Cut(token, "|")
+	if resourceType != tokenType {
+		return resourceType > tokenType
+	}
+	return arn > tokenARN
 }
 
 // s3GrantsIAMAPI is the subset of the IAM client the policy loader calls.
@@ -211,6 +235,13 @@ type s3AccountPolicies struct {
 
 // s3GrantsLoader builds each account's s3AccountPolicies once per sync and shares
 // it between the Grants calls of all that account's buckets.
+//
+// Why a per-sync cache: the SDK runs one sync per process, so entries live for that
+// sync only. A new SyncID, or a cold worker, reloads one
+// GetAccountAuthorizationDetails pagination per account instead of one per bucket.
+// AWS-managed policy documents are cached in the session store. Overlapping syncs
+// would only reload: entries are per-call pointers, so data from two syncs is
+// never mixed.
 type s3GrantsLoader struct {
 	// iamFor returns the IAM client for an account: the connector's own client for
 	// the calling account, the cross-account client for a member account.
@@ -223,6 +254,20 @@ type s3GrantsLoader struct {
 	mu      sync.Mutex
 	syncID  string
 	entries map[string]*s3AccountEntry
+}
+
+// noPrincipalTypes reports that principal types were resolved and none will be
+// synced, so no grant can be emitted.
+func (l *s3GrantsLoader) noPrincipalTypes() bool {
+	if l.principalTypes == nil {
+		return false
+	}
+	for _, ok := range l.principalTypes {
+		if ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *s3GrantsLoader) principalTypeAllowed(rt *v2.ResourceType) bool {
