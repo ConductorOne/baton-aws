@@ -207,7 +207,7 @@ Each bucket resource carries these attributes:
 | `bucket_policy_status` | `present`, `none` (the bucket has no bucket policy), or `unavailable` (S3 refused to return the policy: access denied, or the connector's role is not in the bucket owner's account) |
 | `policy_document` | The bucket policy JSON with its keys in sorted order, only when `bucket_policy_status` is `present` |
 
-By default, buckets carry no entitlements or grants.
+Buckets carry no entitlements or grants.
 
 Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. The connector's own account's buckets are top level, like its IAM users and roles. Member-account buckets are children of their `account_iam` resource and sync only when `account_iam` is synced. Either way, an access review can be scoped to one AWS account by the `aws_account_id` attribute. Directory buckets (S3 Express One Zone) are not synced.
 
