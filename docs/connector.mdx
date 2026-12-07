@@ -253,6 +253,7 @@ How the connector decides, per account:
 * **May overstate access:**
   * An `Allow` with a `Condition` counts as allowing.
   * A `Deny` with a `Condition` or with `NotPrincipal` is not applied.
+  * A `Deny` that names an assumed-role session (`assumed-role/R/s`) does not apply to the role `R` (in AWS it blocks only that session).
   * Policy variables such as `${aws:username}` are not resolved: an `Allow` matches every key the rest of the pattern matches, and a `Deny` ignores only its `Resource` entries that contain a variable.
   * A policy too complex to evaluate counts as able to write.
   * For an `unavailable` bucket, its bucket-policy `Deny` statements are not applied.

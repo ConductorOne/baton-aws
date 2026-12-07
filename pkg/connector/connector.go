@@ -111,18 +111,14 @@ type AWS struct {
 	// See accountResourceType.List.
 	willSyncOrganization       bool
 	willSyncOrganizationalUnit bool
-	// account_iam. account_iam is only emitted when, in addition, cross-account
-	// IAM sync is active (shouldSyncCrossAccountIAM), so callers check both
-	// before naming it as a parent.
-
-	syncSecrets              bool
-	syncSSOUserLastLogin     bool
-	syncIAMUserConsoleAccess bool
-	syncOnlyAttachedPolicies bool
-	syncIAMPolicyGrants      bool
-	syncResourceTags         bool
-	syncS3BucketGrants       bool
-	partition                string
+	syncSecrets                bool
+	syncSSOUserLastLogin       bool
+	syncIAMUserConsoleAccess   bool
+	syncOnlyAttachedPolicies   bool
+	syncIAMPolicyGrants        bool
+	syncResourceTags           bool
+	syncS3BucketGrants         bool
+	partition                  string
 
 	accountProvisioningTarget string
 }
