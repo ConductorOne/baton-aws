@@ -15,7 +15,6 @@ import (
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
-	"github.com/conductorone/baton-sdk/pkg/cli"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
@@ -215,17 +214,6 @@ func TestS3BucketGrantsUnknownPolicyStatusFails(t *testing.T) {
 	}
 }
 
-func TestS3BucketGrantsPrincipalTypeFilter(t *testing.T) {
-	o := newGrantsSyncer(fixtureIAM())
-	o.grants.principalTypes = map[string]bool{"role": true}
-	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
-	require.NoError(t, err)
-	require.NotEmpty(t, grants)
-	for _, p := range grantPrincipals(grants) {
-		require.Contains(t, p, "role ")
-	}
-}
-
 func TestS3BucketGrantsReadOnlyPrincipalNeverGranted(t *testing.T) {
 	api := &fakeGrantsIAM{pages: []*iam.GetAccountAuthorizationDetailsOutput{{
 		RoleDetailList: []iamTypes.RoleDetail{
@@ -319,17 +307,6 @@ func TestS3BucketGrantsOnDeclaresWriteEntitlement(t *testing.T) {
 	}
 }
 
-func TestS3BucketGrantsNoPrincipalTypesSkipsIAMLoad(t *testing.T) {
-	api := fixtureIAM()
-	api.err = errors.New("iam must not be called")
-	o := newGrantsSyncer(api)
-	o.grants.principalTypes = map[string]bool{"iam_user": false, "role": false, "group": false}
-	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
-	require.NoError(t, err)
-	require.Empty(t, grants)
-	require.Zero(t, api.calls)
-}
-
 func TestS3BucketGrantsPaging(t *testing.T) {
 	const n = 1234
 	principals := make([]*v2.ResourceId, 0, n)
@@ -413,36 +390,24 @@ func TestS3BucketGrantsCarrySlimBucketTarget(t *testing.T) {
 	}
 }
 
-// The grants flag only takes effect when s3_bucket is part of the run: with the
-// type filtered out the registered syncer keeps its base, grant-free shape.
-func TestS3BucketGrantsFlagFollowsFilter(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		opts *cli.ConnectorOpts
-		want bool
-	}{
-		{name: "no filter", opts: nil, want: true},
-		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"s3_bucket"}}, want: true},
-		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}, want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			connector := &AWS{
-				syncS3Buckets:      willSyncS3Buckets(tc.opts),
-				syncS3BucketGrants: true,
-				partition:          "aws",
-				globalRegion:       "us-east-1",
-				iamClient:          &iam.Client{},
-				awsClientFactory:   &AWSClientFactory{},
+// The grants flag alone enables the write entitlement and grants.
+func TestS3BucketGrantsFlagEnablesGrants(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		connector := &AWS{
+			syncS3BucketGrants: enabled,
+			partition:          "aws",
+			globalRegion:       "us-east-1",
+			iamClient:          &iam.Client{},
+			awsClientFactory:   &AWSClientFactory{},
+		}
+		found := false
+		for _, syncer := range connector.ResourceSyncers(context.Background()) {
+			if b, ok := syncer.(*s3BucketResourceType); ok {
+				found = true
+				require.Equal(t, enabled, b.writeEntitlement)
+				require.Equal(t, enabled, b.grants != nil)
 			}
-			found := false
-			for _, syncer := range connector.ResourceSyncers(context.Background()) {
-				if b, ok := syncer.(*s3BucketResourceType); ok {
-					found = true
-					require.Equal(t, tc.want, b.writeEntitlement)
-					require.Equal(t, tc.want, b.grants != nil)
-				}
-			}
-			require.True(t, found, "the s3_bucket syncer is always registered")
-		})
+		}
+		require.True(t, found, "the s3_bucket syncer is always registered")
 	}
 }

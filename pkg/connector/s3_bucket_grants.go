@@ -132,11 +132,6 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 		return nil, nil, fmt.Errorf("baton-aws: bucket %s has unknown bucket_policy_status %q, so write grants cannot be computed", bucketName, status)
 	}
 
-	if o.grants.noPrincipalTypes() {
-		// Nothing to grant to: skip the IAM load.
-		return nil, nil, nil
-	}
-
 	data, err := o.grants.policies(ctx, opts, accountID)
 	if err != nil {
 		return nil, nil, err
@@ -160,9 +155,6 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Errorf("baton-aws: s3 bucket grants for %s canceled: %w", bucketName, err)
-		}
-		if !o.grants.principalTypeAllowed(p.resourceType) {
-			continue
 		}
 		// Prefilter: no Allow that could match a write action, in the identity
 		// policies (cached per principal) or the bucket policy naming it.
@@ -247,31 +239,9 @@ type s3GrantsLoader struct {
 	// the calling account, the cross-account client for a member account.
 	iamFor func(ctx context.Context, accountID string) (s3GrantsIAMAPI, error)
 
-	// principalTypes is the set of principal resource type IDs that will be synced;
-	// grants to other types are not emitted. Nil means every type.
-	principalTypes map[string]bool
-
 	mu      sync.Mutex
 	syncID  string
 	entries map[string]*s3AccountEntry
-}
-
-// noPrincipalTypes reports that principal types were resolved and none will be
-// synced, so no grant can be emitted.
-func (l *s3GrantsLoader) noPrincipalTypes() bool {
-	if l.principalTypes == nil {
-		return false
-	}
-	for _, ok := range l.principalTypes {
-		if ok {
-			return false
-		}
-	}
-	return true
-}
-
-func (l *s3GrantsLoader) principalTypeAllowed(rt *v2.ResourceType) bool {
-	return l.principalTypes == nil || l.principalTypes[rt.GetId()]
 }
 
 type s3AccountEntry struct {
@@ -279,9 +249,8 @@ type s3AccountEntry struct {
 	data *s3AccountPolicies
 }
 
-func newS3GrantsLoader(iamClient *iam.Client, factory *AWSClientFactory, clients s3ClientProvider, principalTypes map[string]bool) *s3GrantsLoader {
+func newS3GrantsLoader(iamClient *iam.Client, factory *AWSClientFactory, clients s3ClientProvider) *s3GrantsLoader {
 	return &s3GrantsLoader{
-		principalTypes: principalTypes,
 		iamFor: func(ctx context.Context, accountID string) (s3GrantsIAMAPI, error) {
 			callingAccountID, _, err := clients.callingIdentity(ctx)
 			if err != nil {

@@ -114,9 +114,6 @@ type AWS struct {
 	// account_iam. account_iam is only emitted when, in addition, cross-account
 	// IAM sync is active (shouldSyncCrossAccountIAM), so callers check both
 	// before naming it as a parent.
-	// s3GrantPrincipalTypes is the set of principal types (iam_user, role, group)
-	// this run will sync; s3 bucket grants are only emitted to those. Nil means all.
-	s3GrantPrincipalTypes map[string]bool
 
 	syncSecrets              bool
 	syncSSOUserLastLogin     bool
@@ -370,12 +367,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// ConnectorOpts at all), matching ConnectorOpts.WillSyncResourceType's own default.
 	willSyncOrganization := true
 	willSyncOrganizationalUnit := true
-	var s3GrantPrincipalTypes map[string]bool
 	if connectorOpts != nil {
-		s3GrantPrincipalTypes = map[string]bool{}
-		for _, rt := range []*v2.ResourceType{resourceTypeIAMUser, resourceTypeRole, resourceTypeIAMGroup} {
-			s3GrantPrincipalTypes[rt.Id] = connectorOpts.WillSyncResourceType(rt.Id)
-		}
 		willSyncOrganization = connectorOpts.WillSyncResourceType(resourceTypeOrganization.Id)
 		willSyncOrganizationalUnit = connectorOpts.WillSyncResourceType(resourceTypeOrganizationalUnit.Id)
 	}
@@ -465,7 +457,6 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 
 		willSyncOrganization:       willSyncOrganization,
 		willSyncOrganizationalUnit: willSyncOrganizationalUnit,
-		s3GrantPrincipalTypes:      s3GrantPrincipalTypes,
 	}
 
 	rv.awsClientFactory = NewAWSClientFactory(config, rv, httpClient)
@@ -676,7 +667,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	buckets := s3BucketBuilder(s3Clients, c.s3Region())
 	if c.syncS3BucketGrants {
 		l.Debug("syncS3BucketGrants. enabling the s3_bucket write entitlement and grants")
-		buckets.enableGrants(newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients, c.s3GrantPrincipalTypes))
+		buckets.enableGrants(newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients))
 	}
 	rs = append(rs, buckets)
 	return rs
