@@ -28,7 +28,7 @@ func (o *servicePrincipalResourceType) List(ctx context.Context, parentId *v2.Re
 	if parentId != nil {
 		return nil, nil, nil
 	}
-	result, next, err := o.scan.page(ctx, opts.SyncID, opts.PageToken.Token)
+	result, next, err := o.scan.page(ctx, opts.SyncID, o.resourceType.Id, opts.PageToken.Token)
 	if err != nil {
 		return nil, nil, err
 	}
