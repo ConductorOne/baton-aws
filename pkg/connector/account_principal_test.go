@@ -418,6 +418,6 @@ func TestScanAccountPrincipalsAssumeErrorFailsThePage(t *testing.T) {
 	h.src.orgs = &namedOrgs{accounts: map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}}
 	h.src.needOwnAccount = true
 	h.assumeErr[testPeerAcct] = errors.New("connection reset")
-	_, _, err := h.src.page(context.Background(), nil, "s1", "")
+	_, _, err := h.src.page(context.Background(), nil, "s1", testReader, "")
 	require.Error(t, err, "an assume error that is not AccessDenied must not hide the account")
 }

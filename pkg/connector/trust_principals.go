@@ -107,11 +107,9 @@ func classifyServiceAndProviders(tp trustPrincipals) ([]serviceRef, []providerRe
 			skips.Wildcard++
 			continue
 		}
-		id, ok := servicePrincipalID(s)
-		if !ok {
-			skips.Unsupported++
-			continue
-		}
+		// servicePrincipalID fails only for a blank or wildcard value, which the
+		// checks above skip, so the ID is always valid here.
+		id, _ := servicePrincipalID(s)
 		if seen[id] {
 			continue
 		}

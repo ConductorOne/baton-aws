@@ -19,13 +19,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// scannedAccount is one account whose roles the scan reads, with the trust
-// policy document of each role.
-type scannedAccount struct {
-	id       string
-	trustDoc []string
-}
-
 // accountParents says which account resource the sync emits, so the scan can
 // set the parent of an ARN-form identity provider or an account principal.
 // resourceType is nil when the sync emits no account resources (single-account
@@ -150,21 +143,6 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 	return rv
 }
 
-// scanTrust is the pure part of the scan. It reads the trust policies of the
-// scanned accounts and returns each distinct service and identity provider
-// once. A document that cannot be parsed fails the scan, as it fails a page.
-func scanTrust(accounts []scannedAccount, parents accountParents) (scanResult, error) {
-	acc := newTrustAccumulator()
-	for _, account := range accounts {
-		for _, doc := range account.trustDoc {
-			if err := acc.add(doc, awsPartition); err != nil {
-				return scanResult{}, fmt.Errorf("baton-aws: failed to parse trust policy in account %s: %w", account.id, err)
-			}
-		}
-	}
-	return acc.result(parents), nil
-}
-
 // trustScanSource reads the trust policies of the accounts that the role List
 // reads, one account page at a time. The account set is the same as the one of
 // the role List:
@@ -175,7 +153,10 @@ func scanTrust(accounts []scannedAccount, parents accountParents) (scanResult, e
 //     account_iam.go parseAssumeRole), read with GetIAMClient (the role List with
 //     an account_iam parent, role.go List).
 //
-// An account that GetIAMClient cannot reach is skipped, as account_iam skips it.
+// An account that STS refuses to assume (AccessDenied) is skipped. account_iam skips
+// an account on any assume error (CXP-862), but client() fails the page on any other
+// assume error, on purpose: a skip changes the parent of a provider, so a transient
+// error must not decide it, and the SDK retries the failed page.
 // A ListRoles failure fails the page, as it fails the role List. A trust policy
 // that cannot be parsed fails the page too, so the sync fails and C1 keeps the
 // previous data.
@@ -192,9 +173,26 @@ type trustScanSource struct {
 	callerAccount func(ctx context.Context) (string, error)
 	iamForAccount func(ctx context.Context, accountID string) (iam.ListRolesAPIClient, error)
 
+	// readers is the number of resource types that read each page. The cache drops
+	// a page when all of them have read it. Zero means the three types: service principal, identity provider and
+	// account principal.
+	readers int
+
 	mu     sync.Mutex
 	syncID string
 	plan   *trustScanPlan
+
+	// pages caches the result of each page of the current sync, by page token, so
+	// the types share one pass of ListRoles. Only the current sync ID is kept.
+	pagesSyncID string
+	pages       map[string]*cachedScanPage
+}
+
+// cachedScanPage is the result of one page and the readers that have taken it.
+type cachedScanPage struct {
+	result scanResult
+	next   string
+	seen   map[string]bool
 }
 
 func newTrustScanSource(c *AWS) *trustScanSource {
@@ -202,6 +200,7 @@ func newTrustScanSource(c *AWS) *trustScanSource {
 		crossAccount:   c.shouldSyncCrossAccountIAM(),
 		orgsEnabled:    c.orgsEnabled,
 		needOwnAccount: c.trustGrantScope.accountPrincipals,
+		readers:        3,
 		ownIAM:         c.iamClient,
 		orgs:           c.orgClient,
 		callerAccount: func(ctx context.Context) (string, error) {
@@ -234,13 +233,34 @@ type trustScanPlan struct {
 	names map[string]string
 }
 
-// planFor builds the account list once for each sync.
+// planFor builds the account list once for each sync. The lock is not held while
+// the plan is built (STS and ListAccounts calls). Two callers can build it twice
+// at the same time. The first plan stored is the one both use.
 func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore, syncID string) (*trustScanPlan, error) {
+	s.mu.Lock()
+	if s.plan != nil && s.syncID == syncID {
+		plan := s.plan
+		s.mu.Unlock()
+		return plan, nil
+	}
+	s.mu.Unlock()
+
+	plan, err := s.buildPlan(ctx, ss)
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.plan != nil && s.syncID == syncID {
 		return s.plan, nil
 	}
+	s.syncID = syncID
+	s.plan = plan
+	return plan, nil
+}
+
+func (s *trustScanSource) buildPlan(ctx context.Context, ss sessions.SessionStore) (*trustScanPlan, error) {
 	plan := &trustScanPlan{assumeFailed: map[string]bool{}, names: map[string]string{}}
 	if s.crossAccount || s.orgsEnabled || s.needOwnAccount {
 		ownID, err := s.callerAccount(ctx)
@@ -280,8 +300,6 @@ func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore,
 			rememberOrgAccountNames(ctx, ss, plan.names)
 		}
 	}
-	s.syncID = syncID
-	s.plan = plan
 	return plan, nil
 }
 
@@ -354,16 +372,21 @@ func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accou
 		return s.ownIAM, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if plan.assumeFailed[accountID] {
+	denied := plan.assumeFailed[accountID]
+	s.mu.Unlock()
+	if denied {
 		return nil, nil
 	}
+	// The lock is not held during the assume role call. Two callers can assume the
+	// same account at the same time. The client factory caches the working client.
 	client, err := s.iamForAccount(ctx, accountID)
 	if err != nil {
 		if isAssumeDenied(err) {
 			ctxzap.Extract(ctx).Info("baton-aws: skipping account in trust scan",
 				zap.String("accountId", accountID), zap.Error(err))
+			s.mu.Lock()
 			plan.assumeFailed[accountID] = true
+			s.mu.Unlock()
 			return nil, nil
 		}
 		return nil, wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
@@ -401,10 +424,62 @@ func (s *trustScanSource) read(ctx context.Context, plan *trustScanPlan, account
 	return client != nil, nil
 }
 
-// page scans one account, or one ListRoles page of it. pageToken is empty for
+// page returns one page of the scan for a reader (a resource type). The types
+// read the same token sequence, so the first reader scans a page and the others
+// take the cached result: ListRoles runs once for each page of a sync. A page
+// that fails is not cached. The cache keeps only the current sync ID, and drops a
+// page when every reader has taken it.
+func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, syncID, reader, pageToken string) (scanResult, string, error) {
+	s.mu.Lock()
+	if s.pagesSyncID != syncID || s.pages == nil {
+		s.pagesSyncID = syncID
+		s.pages = map[string]*cachedScanPage{}
+	}
+	if c, ok := s.pages[pageToken]; ok {
+		result, next := c.result, c.next
+		s.take(pageToken, c, reader)
+		s.mu.Unlock()
+		return result, next, nil
+	}
+	s.mu.Unlock()
+
+	result, next, err := s.scanPage(ctx, ss, syncID, pageToken)
+	if err != nil {
+		return scanResult{}, "", err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pagesSyncID != syncID {
+		// A newer sync started while this page was read. Do not cache it.
+		return result, next, nil
+	}
+	c, ok := s.pages[pageToken]
+	if !ok {
+		c = &cachedScanPage{result: result, next: next, seen: map[string]bool{}}
+		s.pages[pageToken] = c
+	}
+	s.take(pageToken, c, reader)
+	return c.result, c.next, nil
+}
+
+// take marks the page as read by reader, and drops it when all readers have read
+// it. The caller holds s.mu.
+func (s *trustScanSource) take(pageToken string, c *cachedScanPage, reader string) {
+	c.seen[reader] = true
+	readers := s.readers
+	if readers == 0 {
+		readers = 3
+	}
+	if len(c.seen) >= readers {
+		delete(s.pages, pageToken)
+	}
+}
+
+// scanPage scans one account, or one ListRoles page of it. pageToken is empty for
 // the first page. The next token names the account and role marker to read
 // next, and is empty after the last page.
-func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, syncID, pageToken string) (scanResult, string, error) {
+func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore, syncID, pageToken string) (scanResult, string, error) {
 	plan, err := s.planFor(ctx, ss, syncID)
 	if err != nil {
 		return scanResult{}, "", err
@@ -412,7 +487,7 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, sy
 
 	bag := &pagination.Bag{}
 	if err := bag.Unmarshal(pageToken); err != nil {
-		return scanResult{}, "", err
+		return scanResult{}, "", fmt.Errorf("baton-aws: invalid trust scan page token: %w", err)
 	}
 	account, marker := plan.ownID, ""
 	if cur := bag.Current(); cur != nil {
@@ -427,6 +502,9 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, sy
 		return marshalScanState(id, "")
 	}
 
+	// A token can name an account that is not in the plan: the account left the
+	// organization between pages, or the plan was built again after a resume. The
+	// scan then moves to the next account in ID order.
 	known := account == plan.ownID
 	if !known {
 		i := sort.SearchStrings(plan.others, account)
@@ -438,6 +516,9 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, sy
 		if err != nil {
 			return scanResult{}, "", err
 		}
+	} else {
+		ctxzap.Extract(ctx).Debug("baton-aws: trust scan token names an account that is not in the plan, moving to the next account",
+			zap.String("accountId", account))
 	}
 	if client == nil {
 		token, err := nextAccount()
@@ -517,5 +598,9 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, sy
 func marshalScanState(account, marker string) (string, error) {
 	bag := &pagination.Bag{}
 	bag.Push(pagination.PageState{ResourceTypeID: "trust_scan_account", ResourceID: account, Token: marker})
-	return bag.Marshal()
+	token, err := bag.Marshal()
+	if err != nil {
+		return "", fmt.Errorf("baton-aws: failed to marshal trust scan page token: %w", err)
+	}
+	return token, nil
 }

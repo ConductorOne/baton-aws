@@ -39,8 +39,9 @@ type roleResourceType struct {
 	// skips adds up skipped trust principals for each sync, for the log.
 	skips *syncSkips
 
-	// grantScope says which opt-in principal types (service_principal,
-	// identity_provider) this sync emits. The trust grants cover only those.
+	// grantScope is the set of principal types (service_principal,
+	// identity_provider) that the local type filter (--sync-resource-types)
+	// includes. The builders always register, so it only skips grant work.
 	grantScope trustGrantScope
 }
 
