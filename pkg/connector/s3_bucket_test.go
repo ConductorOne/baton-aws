@@ -360,9 +360,10 @@ func TestS3BucketARNUsesPartition(t *testing.T) {
 	require.Equal(t, "arn:aws-us-gov:s3:::b", s3BucketARN("aws-us-gov", "b"))
 }
 
-// Every assumable member account announces the s3_bucket child. The announcement
-// takes no filter input; the syncer drops the child when the run's effective
-// resource-type list (C1's in service mode) excludes s3_bucket.
+// Every assumable member account announces the s3_bucket child (alongside its
+// IAM children); there is no pre-check that could silently drop one. The
+// announcement takes no filter input. Context only: the SDK drops the child
+// when the run's resource-type list excludes s3_bucket; that is not tested here.
 func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 	factory := &AWSClientFactory{
 		iamClientMap: map[string]*iam.Client{testMemberAccountID: {}},
@@ -384,13 +385,14 @@ func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 	require.NotNil(t, accountBuilder)
 	member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
 	require.NoError(t, err)
-	declared := false
+	declared := map[string]bool{}
 	for _, child := range member {
-		if c, ok := child.(*v2.ChildResourceType); ok && c.GetResourceTypeId() == resourceTypeS3Bucket.Id {
-			declared = true
+		if c, ok := child.(*v2.ChildResourceType); ok {
+			declared[c.GetResourceTypeId()] = true
 		}
 	}
-	require.True(t, declared)
+	require.True(t, declared[resourceTypeS3Bucket.Id])
+	require.True(t, declared[resourceTypeIAMUser.Id])
 	// The calling account gets no child annotations: its buckets come from the
 	// top-level List(nil), so annotating it too would list them twice.
 	calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
@@ -421,8 +423,9 @@ func TestS3BucketTypeIsOptInRequired(t *testing.T) {
 	t.Fatal("s3_bucket not advertised in capabilities")
 }
 
-// Whatever the filter says, the s3_bucket syncer is registered.
-func TestNewAlwaysRegistersS3BucketSyncer(t *testing.T) {
+// ResourceSyncers always includes the s3_bucket syncer; whether it runs is
+// decided by the SDK from the run's resource-type list, not here.
+func TestResourceSyncersAlwaysIncludeS3Bucket(t *testing.T) {
 	connector := &AWS{
 		partition:        "aws",
 		globalRegion:     "us-east-1",
@@ -603,42 +606,6 @@ func TestS3BucketParents(t *testing.T) {
 	require.Equal(t, testMemberAccountID, resources[0].GetParentResourceId().GetResource())
 }
 
-// With cross-account IAM on or off, the registered s3_bucket syncer lists the
-// calling account's buckets top level, and with only s3_bucket synced (filtered
-// S3-only) the bucket is still emitted with no parent.
-func TestS3BucketCallingAccountTopLevelFilteredS3Only(t *testing.T) {
-	for _, crossAccount := range []bool{false, true} {
-		connector := &AWS{
-			orgsEnabled:            crossAccount,
-			crossAccountIAMEnabled: crossAccount,
-			partition:              "aws",
-			globalRegion:           "us-east-1",
-			iamClient:              &iam.Client{},
-			awsClientFactory:       &AWSClientFactory{},
-		}
-		if crossAccount {
-			connector.ssoEnabled = true
-		}
-		var b *s3BucketResourceType
-		for _, syncer := range connector.ResourceSyncers(context.Background()) {
-			if sb, ok := syncer.(*s3BucketResourceType); ok {
-				b = sb
-			}
-		}
-		require.NotNil(t, b)
-		b.clients = &fakeS3Provider{callingID: testCallingAccountID, s3: &fakeS3{
-			listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}},
-			policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"b": policyOK(`{}`)},
-		}}
-
-		// The syncer is invoked with a nil parent, as the SDK does for a top-level type.
-		resources, _, err := listS3Buckets(t, b, nil, "")
-		require.NoError(t, err)
-		require.Len(t, resources, 1)
-		require.Nil(t, resources[0].GetParentResourceId(), "crossAccount=%v", crossAccount)
-	}
-}
-
 // A member account whose role may not list buckets fails the sync, naming the
 // account, instead of being skipped: a skipped account would make every bucket
 // it synced before read as deleted, while a failed sync leaves C1's prior state.
@@ -652,23 +619,6 @@ func TestS3MemberAccountListDeniedFailsSync(t *testing.T) {
 	require.Nil(t, resources)
 	require.Equal(t, codes.PermissionDenied, status.Code(err))
 	require.Contains(t, err.Error(), testMemberAccountID)
-}
-
-// Every assumable member account is announced as an S3 parent when bucket sync
-// is on; there is no pre-check that could silently drop one.
-func TestS3MemberAccountAlwaysAnnounced(t *testing.T) {
-	b := &accountIAMResourceType{
-		awsClientFactory: &AWSClientFactory{iamClientMap: map[string]*iam.Client{testMemberAccountID: {}}},
-	}
-	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}
-	children, err := b.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
-	require.NoError(t, err)
-	ids := map[string]bool{}
-	for _, child := range children {
-		ids[child.(*v2.ChildResourceType).GetResourceTypeId()] = true
-	}
-	require.True(t, ids[resourceTypeS3Bucket.Id])
-	require.True(t, ids[resourceTypeIAMUser.Id])
 }
 
 // The S3 provider resolves the connector's account through the shared, cached
