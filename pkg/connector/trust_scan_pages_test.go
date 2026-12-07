@@ -466,3 +466,82 @@ func mustScanAccount(t *testing.T, token string) string {
 	require.NoError(t, bag.Unmarshal(token))
 	return bag.Current().ResourceID
 }
+
+// readAll reads every page of one sync as one reader, and returns them in order.
+func (h *scanHarness) readAll(t *testing.T, syncID, reader string) []scanPage {
+	t.Helper()
+	var pages []scanPage
+	token := ""
+	for i := 0; i < 50; i++ {
+		res, next, err := h.src.page(context.Background(), syncID, reader, token)
+		require.NoError(t, err)
+		pages = append(pages, scanPage{res, next})
+		if next == "" {
+			return pages
+		}
+		token = next
+	}
+	t.Fatal("scan did not end")
+	return nil
+}
+
+// With a small limit, pages past the limit are not cached. A second reader scans
+// them again and gets equal results. Pages under the limit are still shared.
+func TestTrustScanPageCacheLimitSkipsPagesAndKeepsResults(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	ec2 := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
+	peer := &fakeListRoles{pages: map[string]iam.ListRolesOutput{
+		"":   rolesPage("m1", ec2),
+		"m1": rolesPage(""),
+	}}
+	own := onePage(lambda)
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: own, testPeerAcct: peer})
+	h.src.maxPages = 1
+
+	first := h.readAll(t, "s1", "service_principal")
+	assert.Len(t, h.src.pages, 1, "only one page fits in the cache")
+	second := h.readAll(t, "s1", "identity_provider")
+	assert.Equal(t, first, second)
+	assert.Len(t, first, 3)
+	assert.Equal(t, 1, own.calls, "the first page was cached, so the second reader shared it")
+	assert.Equal(t, 4, peer.calls, "the two pages past the limit were scanned again")
+	// The shared page was dropped after both readers took it. The second reader then
+	// stored one page that no later reader takes. The limit bounds it.
+	assert.LessOrEqual(t, len(h.src.pages), h.src.maxPages)
+}
+
+// Three readers (PR 3): a page is kept until all three have read it, and the limit applies.
+func TestTrustScanPageCacheLimitWithThreeReaders(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	own := &fakeListRoles{pages: map[string]iam.ListRolesOutput{
+		"":   rolesPage("m1", lambda),
+		"m1": rolesPage(""),
+	}}
+	h := newScanHarness(testRoleAcct, false, false, nil, map[string]*fakeListRoles{testRoleAcct: own})
+	h.src.readers = 3
+	h.src.maxPages = 1
+
+	a := h.readAll(t, "s1", "a")
+	b := h.readAll(t, "s1", "b")
+	c := h.readAll(t, "s1", "c")
+	assert.Equal(t, a, b)
+	assert.Equal(t, a, c)
+	assert.Equal(t, 4, own.calls, "page one is shared by three readers; page two is scanned by each")
+	assert.LessOrEqual(t, len(h.src.pages), h.src.maxPages)
+}
+
+// A sync that selects only some types leaves pages in the cache. The limit bounds them.
+func TestTrustScanPageCacheLimitBoundsUnreadPages(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	own := &fakeListRoles{pages: map[string]iam.ListRolesOutput{
+		"":   rolesPage("m1", lambda),
+		"m1": rolesPage("m2", lambda),
+		"m2": rolesPage(""),
+	}}
+	h := newScanHarness(testRoleAcct, false, false, nil, map[string]*fakeListRoles{testRoleAcct: own})
+	h.src.maxPages = 2
+
+	h.readAll(t, "s1", "service_principal")
+	assert.Len(t, h.src.pages, 2)
+}
