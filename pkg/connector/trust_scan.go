@@ -176,7 +176,15 @@ type trustScanSource struct {
 	// readers is the number of resource types that read each page. The cache drops
 	// a page when all of them have read it. Zero means the three types: service principal, identity provider and
 	// account principal.
+	// If a sync selects only some of the types, a page is never read by all of
+	// them. Its cached page then stays until the next sync ID. maxPages bounds the
+	// memory of such pages.
 	readers int
+
+	// maxPages is the largest number of pages the cache holds. Zero means
+	// maxCachedScanPages. A page scanned while the cache is full is not stored.
+	// A later reader of its token scans it again, so only the AWS call count grows.
+	maxPages int
 
 	mu     sync.Mutex
 	syncID string
@@ -187,6 +195,12 @@ type trustScanSource struct {
 	pagesSyncID string
 	pages       map[string]*cachedScanPage
 }
+
+// maxCachedScanPages is the default limit of cached pages. A page holds only the
+// parsed names of one ListRoles page (at most 100 roles), so 1024 pages is a few
+// MB. That covers a large organization when one type reads all its pages before
+// the other type starts.
+const maxCachedScanPages = 1024
 
 // cachedScanPage is the result of one page and the readers that have taken it.
 type cachedScanPage struct {
@@ -456,6 +470,14 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, sy
 	}
 	c, ok := s.pages[pageToken]
 	if !ok {
+		limit := s.maxPages
+		if limit == 0 {
+			limit = maxCachedScanPages
+		}
+		if len(s.pages) >= limit {
+			// The cache is full. Return the result and let a later reader scan it again.
+			return result, next, nil
+		}
 		c = &cachedScanPage{result: result, next: next, seen: map[string]bool{}}
 		s.pages[pageToken] = c
 	}
