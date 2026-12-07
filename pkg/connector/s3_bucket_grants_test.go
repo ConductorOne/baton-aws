@@ -152,8 +152,9 @@ func newGrantsSyncer(api s3GrantsIAMAPI) *s3BucketResourceType {
 func TestS3BucketGrantsPerAccountCombination(t *testing.T) {
 	api := fixtureIAM()
 	o := newGrantsSyncer(api)
-	// The bucket policy names role "named" and denies user "in-group" nothing; it
-	// also names the bounded user, whose boundary must not limit it.
+	// The bucket policy allows role "named" and user "nobody" by exact ARN, and
+	// denies user "bounded" (which has s3:* from an AWS-managed policy but a
+	// boundary allowing only GetObject).
 	bp := `{"Statement":[
 	  {"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::111111111111:role/named","arn:aws:iam::111111111111:user/nobody"]},"Action":"s3:PutObject","Resource":"arn:aws:s3:::data/*"},
 	  {"Effect":"Deny","Principal":{"AWS":"arn:aws:iam::111111111111:user/bounded"},"Action":"s3:*","Resource":"arn:aws:s3:::data/*"}
@@ -167,8 +168,8 @@ func TestS3BucketGrantsPerAccountCombination(t *testing.T) {
 		"role arn:aws:iam::111111111111:role/app",          // customer managed default version (DeleteObject)
 		"role arn:aws:iam::111111111111:role/named",        // bucket policy names the role
 	}, grantPrincipals(grants))
-	// bounded: s3:* from the AWS-managed policy, but the boundary only allows
-	// GetObject and the bucket policy denies it.
+	// bounded is absent: its boundary caps the identity policy at GetObject, and
+	// the bucket policy denies it as well.
 	for _, g := range grants {
 		require.Equal(t, "s3_bucket:"+grantsTest+":write", g.GetEntitlement().GetId())
 	}
@@ -251,17 +252,25 @@ func TestS3BucketGrantsConcurrentCallsBuildOnce(t *testing.T) {
 	api := fixtureIAM()
 	o := newGrantsSyncer(api)
 	res := bucketResource(t, s3BucketPolicyStatusNone, "")
+	type result struct {
+		grants []string
+		err    error
+	}
+	results := make([]result, 8)
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range results {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := o.Grants(context.Background(), res, resourceSdk.SyncOpAttrs{SyncID: "s1"})
-			assert := require.New(t)
-			assert.NoError(err)
+			g, _, err := o.Grants(context.Background(), res, resourceSdk.SyncOpAttrs{SyncID: "s1"})
+			results[i] = result{grants: grantPrincipals(g), err: err}
 		}()
 	}
 	wg.Wait()
+	for _, r := range results {
+		require.NoError(t, r.err)
+		require.Equal(t, results[0].grants, r.grants)
+	}
 	require.Equal(t, 2, api.calls) // two pages, one build
 }
 
@@ -274,6 +283,49 @@ func TestS3BucketGrantsOffKeepsBaseBehavior(t *testing.T) {
 	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{})
 	require.NoError(t, err)
 	require.Empty(t, grants)
+
+	ann := annotations.Annotations(o.ResourceType(context.Background()).GetAnnotations())
+	require.True(t, ann.Contains(&v2.OptInRequired{}))
+	require.True(t, ann.Contains(&v2.SkipEntitlementsAndGrants{}))
+	require.False(t, ann.Contains(&v2.SkipEntitlements{}))
+	perms := &v2.CapabilityPermissions{}
+	_, err = ann.Pick(perms)
+	require.NoError(t, err)
+	var names []string
+	for _, p := range perms.GetPermissions() {
+		names = append(names, p.GetPermission())
+	}
+	require.ElementsMatch(t, []string{"s3:ListAllMyBuckets", "s3:GetBucketPolicy"}, names)
+}
+
+// A bucket-policy Allow naming a user by exact ARN grants it despite a
+// permissions boundary (the same-account user bypass), while a bucket-policy
+// Deny naming a user with an identity Allow removes the grant.
+func TestS3BucketGrantsBucketPolicyVersusBoundaryAndDeny(t *testing.T) {
+	const boundaryARN = "arn:aws:iam::111111111111:policy/boundary-read"
+	api := &fakeGrantsIAM{pages: []*iam.GetAccountAuthorizationDetailsOutput{{
+		UserDetailList: []iamTypes.UserDetail{
+			{
+				Arn: awsSdk.String("arn:aws:iam::111111111111:user/limited"), UserName: awsSdk.String("limited"),
+				PermissionsBoundary: &iamTypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: awsSdk.String(boundaryARN)},
+			},
+			{
+				Arn: awsSdk.String("arn:aws:iam::111111111111:user/denied"), UserName: awsSdk.String("denied"),
+				UserPolicyList: []iamTypes.PolicyDetail{inlinePolicy("w", grantsPolicy("Allow", `"s3:PutObject"`, `"*"`))},
+			},
+		},
+		Policies: []iamTypes.ManagedPolicyDetail{{Arn: awsSdk.String(boundaryARN), PolicyVersionList: []iamTypes.PolicyVersion{
+			{IsDefaultVersion: true, Document: awsSdk.String(url.PathEscape(grantsPolicy("Allow", `"s3:GetObject"`, `"*"`)))},
+		}}},
+	}}}
+	o := newGrantsSyncer(api)
+	bp := `{"Statement":[
+	  {"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:user/limited"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::data/*"},
+	  {"Effect":"Deny","Principal":{"AWS":"arn:aws:iam::111111111111:user/denied"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::data/*"}
+	]}`
+	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusPresent, bp), resourceSdk.SyncOpAttrs{SyncID: "s1"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"iam_user arn:aws:iam::111111111111:user/limited"}, grantPrincipals(grants))
 }
 
 func TestS3BucketGrantsOnDeclaresWriteEntitlement(t *testing.T) {
