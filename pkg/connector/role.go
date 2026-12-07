@@ -6,6 +6,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -38,6 +39,10 @@ type roleResourceType struct {
 
 	// skips adds up skipped trust principals for each sync, for the log.
 	skips *syncSkips
+
+	// missingTrustPolicy counts roles with no trust policy in their profile, so
+	// that the warning is sampled (review rule L7).
+	missingTrustPolicy atomic.Int64
 }
 
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -183,9 +188,14 @@ func (o *roleResourceType) Grants(
 		// ListRoles response (roleProfile), so Grants makes no iam:GetRole call.
 		trustDoc := roleTrustPolicyFromProfile(resource)
 		if trustDoc == "" {
-			l.Debug("baton-aws: role has no trust policy in its profile, no trust grants for this role",
-				zap.String("role_arn", resource.Id.Resource),
-			)
+			// Every IAM role has a trust policy, and ListRoles returns it. A missing
+			// value means that the stored role data is not complete.
+			if n := o.missingTrustPolicy.Add(1); shouldLogSampled(n) {
+				l.Warn("baton-aws: role has no trust policy in its profile, no trust grants for this role",
+					zap.String("role_arn", resource.Id.Resource),
+					zap.Int64("total_occurrences", n),
+				)
+			}
 		} else {
 			// A trust policy that cannot be parsed fails the sync, so C1 keeps the
 			// previous data and does not revoke the trust grants of this role.
@@ -237,11 +247,18 @@ func (o *roleResourceType) Grants(
 }
 
 // roleTrustPolicyFromProfile returns the trust policy document that List stored in
-// the role profile. List stores the profile on the resource, not on the role trait.
-// It returns an empty string when the role has no trust policy.
+// the role profile. List stores the profile on the resource, not on the role
+// trait. resourceSdk.GetProfile reads the resource profile first, then the trait
+// profiles. It returns an empty string when the profile has no trust policy.
 func roleTrustPolicyFromProfile(resource *v2.Resource) string {
-	doc, _ := resourceSdk.GetProfileStringValue(resource.GetProfile(), roleTrustPolicyProfileField)
+	doc, _ := resourceSdk.GetProfileStringValue(resourceSdk.GetProfile(resource), roleTrustPolicyProfileField)
 	return doc
+}
+
+// shouldLogSampled reports whether occurrence n of a recurring warning is logged:
+// occurrences 1, 10 and 100, then every 1000 (review rule L7).
+func shouldLogSampled(n int64) bool {
+	return n == 1 || n == 10 || n == 100 || n%1000 == 0
 }
 
 func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool) *roleResourceType {
