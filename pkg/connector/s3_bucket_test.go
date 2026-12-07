@@ -19,7 +19,6 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
-	"github.com/conductorone/baton-sdk/pkg/cli"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
@@ -361,57 +360,42 @@ func TestS3BucketARNUsesPartition(t *testing.T) {
 	require.Equal(t, "arn:aws-us-gov:s3:::b", s3BucketARN("aws-us-gov", "b"))
 }
 
-// Every assumable member account announces the s3_bucket child, whatever the
-// local resource-type filter says: the syncer drops it when the run's effective
-// list (C1's in service mode) excludes s3_bucket.
+// Every assumable member account announces the s3_bucket child. The announcement
+// takes no filter input; the syncer drops the child when the run's effective
+// resource-type list (C1's in service mode) excludes s3_bucket.
 func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 	factory := &AWSClientFactory{
 		iamClientMap: map[string]*iam.Client{testMemberAccountID: {}},
 	}
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}
-
-	for _, tc := range []struct {
-		name string
-		opts *cli.ConnectorOpts
-	}{
-		{name: "nil opts", opts: nil},
-		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}},
-		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// The announcement takes no input from the filter, so opts is
-			// deliberately unused: the connector is built the same way for all.
-			_ = tc.opts
-			connector := &AWS{
-				orgsEnabled:      true,
-				partition:        "aws",
-				globalRegion:     "us-east-1",
-				iamClient:        &iam.Client{},
-				awsClientFactory: factory,
-			}
-			var accountBuilder *accountIAMResourceType
-			for _, syncer := range connector.ResourceSyncers(context.Background()) {
-				if syncer.ResourceType(context.Background()).GetId() == resourceTypeAccountIam.Id {
-					accountBuilder = syncer.(*accountIAMResourceType)
-				}
-			}
-			require.NotNil(t, accountBuilder)
-			member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
-			require.NoError(t, err)
-			declared := false
-			for _, child := range member {
-				if c, ok := child.(*v2.ChildResourceType); ok && c.GetResourceTypeId() == resourceTypeS3Bucket.Id {
-					declared = true
-				}
-			}
-			require.True(t, declared)
-			// The calling account gets no child annotations: its buckets come from the
-			// top-level List(nil), so annotating it too would list them twice.
-			calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
-			require.NoError(t, err)
-			require.Empty(t, calling)
-		})
+	connector := &AWS{
+		orgsEnabled:      true,
+		partition:        "aws",
+		globalRegion:     "us-east-1",
+		iamClient:        &iam.Client{},
+		awsClientFactory: factory,
 	}
+	var accountBuilder *accountIAMResourceType
+	for _, syncer := range connector.ResourceSyncers(context.Background()) {
+		if syncer.ResourceType(context.Background()).GetId() == resourceTypeAccountIam.Id {
+			accountBuilder = syncer.(*accountIAMResourceType)
+		}
+	}
+	require.NotNil(t, accountBuilder)
+	member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
+	require.NoError(t, err)
+	declared := false
+	for _, child := range member {
+		if c, ok := child.(*v2.ChildResourceType); ok && c.GetResourceTypeId() == resourceTypeS3Bucket.Id {
+			declared = true
+		}
+	}
+	require.True(t, declared)
+	// The calling account gets no child annotations: its buckets come from the
+	// top-level List(nil), so annotating it too would list them twice.
+	calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
+	require.NoError(t, err)
+	require.Empty(t, calling)
 }
 
 func TestS3BucketRegisteredInCapabilities(t *testing.T) {
