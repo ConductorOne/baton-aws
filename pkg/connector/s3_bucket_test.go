@@ -579,10 +579,9 @@ func TestS3SyncerRegionWithoutGlobalRegion(t *testing.T) {
 	t.Fatal("s3 bucket syncer not registered")
 }
 
-// With account_iam emitted, the calling account's buckets get its account_iam as
-// parent, so every bucket can be scoped to its account by hierarchy; member
-// buckets keep the parent the SDK passed in.
-func TestS3BucketCallingAccountParent(t *testing.T) {
+// The calling account's buckets are always top level; member-account buckets
+// keep the account_iam parent the SDK passed in.
+func TestS3BucketParents(t *testing.T) {
 	newFake := func() *fakeS3 {
 		return &fakeS3{
 			listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}},
@@ -591,55 +590,52 @@ func TestS3BucketCallingAccountParent(t *testing.T) {
 	}
 
 	b := s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
-	b.parentCallingAccount = true
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
-	require.Equal(t, resourceTypeAccountIam.Id, resources[0].GetParentResourceId().GetResourceType())
-	require.Equal(t, testCallingAccountID, resources[0].GetParentResourceId().GetResource())
+	require.Nil(t, resources[0].GetParentResourceId())
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	b = s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
-	b.parentCallingAccount = true
 	resources, _, err = listS3Buckets(t, b, member, "")
 	require.NoError(t, err)
+	require.Equal(t, resourceTypeAccountIam.Id, resources[0].GetParentResourceId().GetResourceType())
 	require.Equal(t, testMemberAccountID, resources[0].GetParentResourceId().GetResource())
 }
 
-// The calling account's buckets point at account_iam whenever cross-account IAM
-// is active, regardless of the local resource-type filter.
-func TestS3BucketCallingAccountParentFollowsCrossAccountIAM(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		orgsEnabled     bool
-		ssoEnabled      bool
-		crossAccountIAM bool
-		want            bool
-	}{
-		{name: "orgs", orgsEnabled: true, want: true},
-		{name: "single account", want: false},
-		{name: "orgs+sso without cross-account IAM", orgsEnabled: true, ssoEnabled: true, want: false},
-		{name: "orgs+sso with cross-account IAM", orgsEnabled: true, ssoEnabled: true, crossAccountIAM: true, want: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			connector := &AWS{
-				orgsEnabled:            tc.orgsEnabled,
-				ssoEnabled:             tc.ssoEnabled,
-				crossAccountIAMEnabled: tc.crossAccountIAM,
-				partition:              "aws",
-				globalRegion:           "us-east-1",
-				iamClient:              &iam.Client{},
-				awsClientFactory:       &AWSClientFactory{},
+// With cross-account IAM on or off, the registered s3_bucket syncer lists the
+// calling account's buckets top level, and with only s3_bucket synced (filtered
+// S3-only) the bucket is still emitted with no parent.
+func TestS3BucketCallingAccountTopLevelFilteredS3Only(t *testing.T) {
+	for _, crossAccount := range []bool{false, true} {
+		connector := &AWS{
+			orgsEnabled:            crossAccount,
+			crossAccountIAMEnabled: crossAccount,
+			partition:              "aws",
+			globalRegion:           "us-east-1",
+			iamClient:              &iam.Client{},
+			awsClientFactory:       &AWSClientFactory{},
+		}
+		if crossAccount {
+			connector.ssoEnabled = true
+		}
+		var b *s3BucketResourceType
+		for _, syncer := range connector.ResourceSyncers(context.Background()) {
+			if sb, ok := syncer.(*s3BucketResourceType); ok {
+				b = sb
 			}
-			found := false
-			for _, syncer := range connector.ResourceSyncers(context.Background()) {
-				if b, ok := syncer.(*s3BucketResourceType); ok {
-					found = true
-					require.Equal(t, tc.want, b.parentCallingAccount)
-				}
-			}
-			require.True(t, found)
-		})
+		}
+		require.NotNil(t, b)
+		b.clients = &fakeS3Provider{callingID: testCallingAccountID, s3: &fakeS3{
+			listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}},
+			policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"b": policyOK(`{}`)},
+		}}
+
+		// The syncer is invoked with a nil parent, as the SDK does for a top-level type.
+		resources, _, err := listS3Buckets(t, b, nil, "")
+		require.NoError(t, err)
+		require.Len(t, resources, 1)
+		require.Nil(t, resources[0].GetParentResourceId(), "crossAccount=%v", crossAccount)
 	}
 }
 

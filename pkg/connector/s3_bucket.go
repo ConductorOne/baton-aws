@@ -92,10 +92,6 @@ type s3BucketResourceType struct {
 	resourceType  *v2.ResourceType
 	clients       s3ClientProvider
 	defaultRegion string
-
-	// parentCallingAccount makes the calling account's buckets children of
-	// its account_iam resource. Only set when that resource is emitted.
-	parentCallingAccount bool
 }
 
 func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
@@ -135,10 +131,10 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		parent:          parentId,
 	}
 	if scope.accountID == "" {
+		// Top level, like the calling account's IAM users and roles. The connector
+		// cannot see C1's effective resource-type list, so a parent that depends
+		// on account_iam being synced could dangle when only s3_bucket is.
 		scope.accountID = callingAccountID
-		if o.parentCallingAccount {
-			scope.parent = &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: callingAccountID}
-		}
 	}
 	accountID := scope.accountID
 

@@ -209,7 +209,7 @@ Each bucket resource carries these attributes:
 
 Buckets carry no entitlements or grants.
 
-Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. Every bucket appears under its account, including the connector's own account, so an access review can be scoped to one AWS account either by that hierarchy or by the `aws_account_id` attribute. Without Organizations cross-account IAM sync there is only one account, and its buckets appear at the top level. If `account_iam` isn't synced in a run while cross-account IAM sync is active, buckets keep the account parent and member-account buckets aren't synced. Directory buckets (S3 Express One Zone) are not synced.
+Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. The connector's own account's buckets are top level, like its IAM users and roles. Member-account buckets are children of their `account_iam` resource and sync only when `account_iam` is synced. Either way, an access review can be scoped to one AWS account by the `aws_account_id` attribute. Directory buckets (S3 Express One Zone) are not synced.
 
 The setting needs the following permissions on the connector role and, for member accounts, on the role the connector assumes in each one:
 

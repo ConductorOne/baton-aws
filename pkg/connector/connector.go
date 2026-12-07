@@ -656,15 +656,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	}
 
 	l.Debug("creating s3BucketBuilder")
-	buckets := s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region())
-	// The calling account's buckets hang off its account_iam resource whenever
-	// that resource is emitted, so a review can be scoped to one account by
-	// hierarchy for every account, not only for member accounts. Without it
-	// (single-account mode) they stay top level. The parent must not depend on
-	// the local resource-type filter, so a bucket's parent never changes
-	// between runs.
-	buckets.parentCallingAccount = c.shouldSyncCrossAccountIAM()
-	rs = append(rs, buckets)
+	rs = append(rs, s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region()))
 	return rs
 }
 
