@@ -169,14 +169,28 @@ func TestRoleGrants_NoTrustPolicyInProfile_NoTrustGrants(t *testing.T) {
 	require.EqualValues(t, 1, warns[0].ContextMap()["total_occurrences"])
 }
 
-func TestShouldLogSampled(t *testing.T) {
-	var logged []int64
-	for n := int64(1); n <= 3000; n++ {
-		if shouldLogSampled(n) {
-			logged = append(logged, n)
+// The missing trust policy warning is sampled: occurrences 1 and 10 of 20 are logged.
+func TestRoleGrants_NoTrustPolicyInProfile_WarningIsSampled(t *testing.T) {
+	client, _ := iamClientByOperation(map[string]opStub{
+		"ListRoles": {result: listRolesOutput(nil)},
+	})
+	o := iamRoleBuilder(client, nil, false, false)
+	resource := listOneRole(t, o)
+	core, logs := newLogRecorder()
+	ctx := ctxWithLogger(zap.New(core))
+
+	for range 20 {
+		_, _, err := o.Grants(ctx, resource, resourceSdk.SyncOpAttrs{})
+		require.NoError(t, err)
+	}
+
+	var occurrences []any
+	for _, e := range logs.All() {
+		if e.Level == zapcore.WarnLevel {
+			occurrences = append(occurrences, e.ContextMap()["total_occurrences"])
 		}
 	}
-	require.Equal(t, []int64{1, 10, 100, 1000, 2000, 3000}, logged)
+	require.Equal(t, []any{int64(1), int64(10)}, occurrences)
 }
 
 // A trust policy that cannot be parsed fails the sync, so C1 keeps the previous

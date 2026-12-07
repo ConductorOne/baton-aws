@@ -37,12 +37,12 @@ type roleResourceType struct {
 	// syncResourceTags gates the per-role iam:ListRoleTags call. See tags.go.
 	syncResourceTags bool
 
-	// skips adds up skipped trust principals for each sync, for the log.
-	skips *syncSkips
-
 	// missingTrustPolicy counts roles with no trust policy in their profile, so
 	// that the warning is sampled (review rule L7).
 	missingTrustPolicy atomic.Int64
+
+	// skips adds up skipped trust principals for each sync, for the log.
+	skips *syncSkips
 }
 
 func (o *roleResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -190,7 +190,8 @@ func (o *roleResourceType) Grants(
 		if trustDoc == "" {
 			// Every IAM role has a trust policy, and ListRoles returns it. A missing
 			// value means that the stored role data is not complete.
-			if n := o.missingTrustPolicy.Add(1); shouldLogSampled(n) {
+			// Log occurrences 1, 10 and 100, then every 1000 (review rule L7).
+			if n := o.missingTrustPolicy.Add(1); n == 1 || n == 10 || n == 100 || n%1000 == 0 {
 				l.Warn("baton-aws: role has no trust policy in its profile, no trust grants for this role",
 					zap.String("role_arn", resource.Id.Resource),
 					zap.Int64("total_occurrences", n),
@@ -253,12 +254,6 @@ func (o *roleResourceType) Grants(
 func roleTrustPolicyFromProfile(resource *v2.Resource) string {
 	doc, _ := resourceSdk.GetProfileStringValue(resourceSdk.GetProfile(resource), roleTrustPolicyProfileField)
 	return doc
-}
-
-// shouldLogSampled reports whether occurrence n of a recurring warning is logged:
-// occurrences 1, 10 and 100, then every 1000 (review rule L7).
-func shouldLogSampled(n int64) bool {
-	return n == 1 || n == 10 || n == 100 || n%1000 == 0
 }
 
 func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool) *roleResourceType {
