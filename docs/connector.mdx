@@ -233,20 +233,30 @@ If S3 refuses `s3:GetBucketPolicy` for a bucket, the bucket is still synced with
 
 Turn on **Sync S3 Bucket Grants** (`--sync-s3-bucket-grants`) to give every synced bucket a `write` entitlement (slug `write`, named after the bucket, read-only: grants cannot be requested or revoked from C1) and grant it to the IAM users, roles, and groups whose policy text allows `s3:PutObject` or `s3:DeleteObject` on at least one object of the bucket. It is off by default and applies only when the S3 Bucket resource type is synced. With it off, buckets have no entitlements or grants.
 
-The grant means "an attached policy says this principal can write objects here". It is **not** effective access. Not considered: service control policies, resource control policies, session policies, VPC endpoint policies, KMS key policies, ACLs, access points, S3 Block Public Access, and `Condition` blocks.
+The grant means "an attached policy says this principal can write objects here". It is **not** effective access. The limits below list where it can miss a writer and where it can overstate access.
 
 How the connector decides, per account:
 
 * The connector reads every user, role, group, and customer managed policy in each synced account, and the AWS-managed policies attached to them. Only default policy versions are used.
 * A user's policies are its own, its attached managed policies, and those of its groups. A permissions boundary limits users and roles.
 * Each action is evaluated separately over the set of object keys. `Allow arn:aws:s3:::bucket/*` with `Deny arn:aws:s3:::bucket/logs/*` still grants, because other keys remain writable. A Deny that covers every allowed key removes the grant. `NotAction` and `NotResource` are supported.
-* A bucket policy statement that names a role or user by its exact ARN also grants. A user named there is not limited by its permissions boundary. Account roots, `*`, services, federated principals, and principals of other accounts do not grant. An unconditional `Deny` in the identity policies, the boundary, or the bucket policy removes the keys it covers.
-* An `Allow` with a `Condition` counts as allowing. A `Deny` with a `Condition` is not applied, so the result can include access that a condition would prevent. Policy variables such as `${aws:username}` are not resolved: an `Allow` matches every key the rest of the pattern matches, and a `Deny` ignores only its `Resource` entries that contain a variable. If a policy is too complex to evaluate, the principal is treated as able to write.
-* Only principals in the bucket's own account are evaluated. A bucket in another account than a principal never grants it.
-* A bucket whose policy cannot be read (`bucket_policy_status` is `unavailable`, visible on the bucket) is evaluated with identity policies only: grants that only the bucket policy gives are missed, and its `Deny` statements are not applied. IAM permission errors still fail the sync. Grant `s3:GetBucketPolicy` in every synced account to avoid this.
+* A bucket policy statement that names a role or user by its exact ARN also grants. A user named there is not limited by its permissions boundary. Account roots, services, and federated principals do not grant. An unconditional `Deny` in the identity policies, the boundary, or the bucket policy removes the keys it covers.
+* A bucket whose policy cannot be read (`bucket_policy_status` is `unavailable`, visible on the bucket) is evaluated with identity policies only. IAM permission errors still fail the sync. Grant `s3:GetBucketPolicy` in every synced account to avoid this.
 * Grants are only emitted to principal types (IAM users, roles, groups) that the run syncs.
-* With this setting on, every bucket whose `bucket_policy_status` is `present` or `none` also gets the profile key `bucket_policy_allows_any_principal_write`, a string that is `"true"` or `"false"` (omitted when the status is `unavailable`). It is `"true"` when the bucket policy alone, for a principal matching `"*"` or `{"AWS": "*"}`, allows `s3:PutObject` or `s3:DeleteObject` on at least one object key, after subtracting the unconditional `Deny` statements of the same policy that apply to `*`. Conditional Allows count. A `"*"` Allow does not create a grant per principal, so use this key to find buckets open to any principal, for example by filtering a campaign on it.
-* Known gaps, all of which report more access than exists: a `Deny` with `NotPrincipal` is not applied; an `Allow` that names an assumed-role session (`assumed-role/R/s`) does not grant the role `R`; an `Allow` with `NotPrincipal` never counts.
+* With this setting on, every bucket whose `bucket_policy_status` is `present` or `none` also gets the profile key `bucket_policy_allows_any_principal_write`, a string that is `"true"` or `"false"` (omitted when the status is `unavailable`). It is `"true"` when the bucket policy alone, for a principal matching `"*"` or `{"AWS": "*"}`, allows `s3:PutObject` or `s3:DeleteObject` on at least one object key, after subtracting the unconditional `Deny` statements of the same policy that apply to `*`. Conditional Allows count. Use this key to find buckets open to any principal, for example by filtering a campaign on it.
+* **May miss a writer** (a missing grant does not prove a principal cannot write):
+  * An `Allow` that names an assumed-role session (`assumed-role/R/s`) does not grant the role `R`.
+  * An `Allow` with `NotPrincipal` never counts.
+  * A bucket-policy `Allow` to `*` creates no per-principal grant (see `bucket_policy_allows_any_principal_write` above).
+  * Principals in other accounts are not evaluated.
+  * A bucket whose policy cannot be read (`unavailable`) misses grants that only its bucket policy gives.
+* **May overstate access:**
+  * An `Allow` with a `Condition` counts as allowing.
+  * A `Deny` with a `Condition` or with `NotPrincipal` is not applied.
+  * Policy variables such as `${aws:username}` are not resolved: an `Allow` matches every key the rest of the pattern matches, and a `Deny` ignores only its `Resource` entries that contain a variable.
+  * A policy too complex to evaluate counts as able to write.
+  * For an `unavailable` bucket, its bucket-policy `Deny` statements are not applied.
+  * Service control policies, resource control policies, session policies, KMS key policies, VPC endpoint policies, ACLs, access points, and S3 Block Public Access are not evaluated.
 * Role grants expand through the role's `assignment` entitlement. Group grants are not expanded, because group members are evaluated individually.
 
 It needs these permissions in **every** synced account, in addition to the S3 permissions above:
