@@ -25,7 +25,6 @@ type accountIAMResourceType struct {
 	awsClientFactory *AWSClientFactory
 	aws              *AWS
 	syncSecrets      bool
-	syncS3Buckets    bool
 }
 
 func (o *accountIAMResourceType) ResourceType(_ context.Context) *v2.ResourceType {
@@ -159,11 +158,12 @@ func (o *accountIAMResourceType) parseAssumeRole(
 		// first checking that the role may list buckets. A denied listing then
 		// fails the sync and C1 keeps its prior state; skipping the account
 		// instead would make every bucket it synced before read as deleted.
-		if o.syncS3Buckets {
-			childResourceTypes = append(childResourceTypes, &v2.ChildResourceType{
-				ResourceTypeId: resourceTypeS3Bucket.Id,
-			})
-		}
+		// Always announced: the syncer drops the child when s3_bucket isn't in
+		// the run's effective list, which in service mode comes from C1, not
+		// ConnectorOpts.
+		childResourceTypes = append(childResourceTypes, &v2.ChildResourceType{
+			ResourceTypeId: resourceTypeS3Bucket.Id,
+		})
 		return childResourceTypes, nil
 	}
 
@@ -175,7 +175,6 @@ func accountIAMBuilder(
 	awsClientFactory *AWSClientFactory,
 	aws *AWS,
 	syncSecrets bool,
-	syncS3Buckets bool,
 ) *accountIAMResourceType {
 	return &accountIAMResourceType{
 		resourceType:     resourceTypeAccountIam,
@@ -183,6 +182,5 @@ func accountIAMBuilder(
 		awsClientFactory: awsClientFactory,
 		aws:              aws,
 		syncSecrets:      syncSecrets,
-		syncS3Buckets:    syncS3Buckets,
 	}
 }

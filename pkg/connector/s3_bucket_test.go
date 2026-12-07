@@ -361,51 +361,56 @@ func TestS3BucketARNUsesPartition(t *testing.T) {
 	require.Equal(t, "arn:aws-us-gov:s3:::b", s3BucketARN("aws-us-gov", "b"))
 }
 
-// The bucket syncer is always registered (OptInRequired decides in C1), while the
-// account_iam child annotation follows whether s3_bucket is part of the run: an
-// announced child type that the run filters out would make the SDK crawl it anyway.
-func TestS3BucketChildFollowsRegistration(t *testing.T) {
+// Every assumable member account announces the s3_bucket child, whatever the
+// local resource-type filter says: the syncer drops it when the run's effective
+// list (C1's in service mode) excludes s3_bucket.
+func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 	factory := &AWSClientFactory{
 		iamClientMap: map[string]*iam.Client{testMemberAccountID: {}},
 	}
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}
 
-	for _, enabled := range []bool{false, true} {
-		connector := &AWS{
-			orgsEnabled:      true,
-			syncS3Buckets:    enabled,
-			partition:        "aws",
-			globalRegion:     "us-east-1",
-			iamClient:        &iam.Client{},
-			awsClientFactory: factory,
-		}
-
-		var accountBuilder *accountIAMResourceType
-		registered := false
-		for _, syncer := range connector.ResourceSyncers(context.Background()) {
-			switch syncer.ResourceType(context.Background()).GetId() {
-			case resourceTypeAccountIam.Id:
-				accountBuilder = syncer.(*accountIAMResourceType)
-			case resourceTypeS3Bucket.Id:
-				registered = true
+	for _, tc := range []struct {
+		name string
+		opts *cli.ConnectorOpts
+	}{
+		{name: "nil opts", opts: nil},
+		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}},
+		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The announcement takes no input from the filter, so opts is
+			// deliberately unused: the connector is built the same way for all.
+			_ = tc.opts
+			connector := &AWS{
+				orgsEnabled:      true,
+				partition:        "aws",
+				globalRegion:     "us-east-1",
+				iamClient:        &iam.Client{},
+				awsClientFactory: factory,
 			}
-		}
-		require.True(t, registered, "the s3_bucket syncer is always registered")
-		require.NotNil(t, accountBuilder)
-		member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
-		require.NoError(t, err)
-		declared := false
-		for _, child := range member {
-			if c, ok := child.(*v2.ChildResourceType); ok && c.GetResourceTypeId() == resourceTypeS3Bucket.Id {
-				declared = true
+			var accountBuilder *accountIAMResourceType
+			for _, syncer := range connector.ResourceSyncers(context.Background()) {
+				if syncer.ResourceType(context.Background()).GetId() == resourceTypeAccountIam.Id {
+					accountBuilder = syncer.(*accountIAMResourceType)
+				}
 			}
-		}
-		require.Equal(t, enabled, declared)
-		// The calling account gets no child annotations: its buckets come from the
-		// top-level List(nil), so annotating it too would list them twice.
-		calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
-		require.NoError(t, err)
-		require.Empty(t, calling)
+			require.NotNil(t, accountBuilder)
+			member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
+			require.NoError(t, err)
+			declared := false
+			for _, child := range member {
+				if c, ok := child.(*v2.ChildResourceType); ok && c.GetResourceTypeId() == resourceTypeS3Bucket.Id {
+					declared = true
+				}
+			}
+			require.True(t, declared)
+			// The calling account gets no child annotations: its buckets come from the
+			// top-level List(nil), so annotating it too would list them twice.
+			calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
+			require.NoError(t, err)
+			require.Empty(t, calling)
+		})
 	}
 }
 
@@ -432,44 +437,21 @@ func TestS3BucketTypeIsOptInRequired(t *testing.T) {
 	t.Fatal("s3_bucket not advertised in capabilities")
 }
 
-func TestWillSyncS3Buckets(t *testing.T) {
-	require.True(t, willSyncS3Buckets(nil), "nil opts")
-	require.True(t, willSyncS3Buckets(&cli.ConnectorOpts{}), "no filter syncs every type")
-	require.False(t, willSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}), "filter without s3_bucket")
-	require.True(t, willSyncS3Buckets(&cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user", "s3_bucket"}}))
-}
-
-// Whatever the filter says, New registers the s3_bucket syncer and only the
-// account_iam child announcement follows the filter.
+// Whatever the filter says, the s3_bucket syncer is registered.
 func TestNewAlwaysRegistersS3BucketSyncer(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		opts *cli.ConnectorOpts
-		want bool
-	}{
-		{name: "nil opts", opts: nil, want: true},
-		{name: "no filter", opts: &cli.ConnectorOpts{}, want: true},
-		{name: "filter without s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"iam_user"}}, want: false},
-		{name: "filter with s3_bucket", opts: &cli.ConnectorOpts{SyncResourceTypeIDs: []string{"s3_bucket"}}, want: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			connector := &AWS{
-				syncS3Buckets:    willSyncS3Buckets(tc.opts),
-				partition:        "aws",
-				globalRegion:     "us-east-1",
-				iamClient:        &iam.Client{},
-				awsClientFactory: &AWSClientFactory{},
-			}
-			registered := false
-			for _, syncer := range connector.ResourceSyncers(context.Background()) {
-				if syncer.ResourceType(context.Background()).GetId() == resourceTypeS3Bucket.Id {
-					registered = true
-				}
-			}
-			require.True(t, registered)
-			require.Equal(t, tc.want, connector.syncS3Buckets)
-		})
+	connector := &AWS{
+		partition:        "aws",
+		globalRegion:     "us-east-1",
+		iamClient:        &iam.Client{},
+		awsClientFactory: &AWSClientFactory{},
 	}
+	registered := false
+	for _, syncer := range connector.ResourceSyncers(context.Background()) {
+		if syncer.ResourceType(context.Background()).GetId() == resourceTypeS3Bucket.Id {
+			registered = true
+		}
+	}
+	require.True(t, registered)
 }
 
 // A ListBuckets entry with no name is skipped; the rest of the page syncs.
@@ -598,7 +580,6 @@ func TestS3DefaultRegion(t *testing.T) {
 // region instead of overriding the SDK's environment region with "".
 func TestS3SyncerRegionWithoutGlobalRegion(t *testing.T) {
 	connector := &AWS{
-		syncS3Buckets:    true,
 		partition:        "aws",
 		globalRegion:     "",
 		baseConfig:       awsSdk.Config{Region: "ap-southeast-2"},
@@ -641,30 +622,26 @@ func TestS3BucketCallingAccountParent(t *testing.T) {
 	require.Equal(t, testMemberAccountID, resources[0].GetParentResourceId().GetResource())
 }
 
-// The calling account's buckets may only point at account_iam when that
-// resource is emitted in the run; otherwise the parent would dangle.
-func TestS3BucketCallingAccountParentFollowsAccountIAM(t *testing.T) {
+// The calling account's buckets point at account_iam whenever cross-account IAM
+// is active, regardless of the local resource-type filter.
+func TestS3BucketCallingAccountParentFollowsCrossAccountIAM(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		orgsEnabled        bool
-		ssoEnabled         bool
-		crossAccountIAM    bool
-		willSyncAccountIAM bool
-		want               bool
+		name            string
+		orgsEnabled     bool
+		ssoEnabled      bool
+		crossAccountIAM bool
+		want            bool
 	}{
-		{name: "orgs, account_iam synced", orgsEnabled: true, willSyncAccountIAM: true, want: true},
-		{name: "orgs, account_iam filtered out", orgsEnabled: true, willSyncAccountIAM: false, want: false},
-		{name: "single account", orgsEnabled: false, willSyncAccountIAM: true, want: false},
-		{name: "orgs+sso without cross-account IAM", orgsEnabled: true, ssoEnabled: true, willSyncAccountIAM: true, want: false},
-		{name: "orgs+sso with cross-account IAM", orgsEnabled: true, ssoEnabled: true, crossAccountIAM: true, willSyncAccountIAM: true, want: true},
+		{name: "orgs", orgsEnabled: true, want: true},
+		{name: "single account", want: false},
+		{name: "orgs+sso without cross-account IAM", orgsEnabled: true, ssoEnabled: true, want: false},
+		{name: "orgs+sso with cross-account IAM", orgsEnabled: true, ssoEnabled: true, crossAccountIAM: true, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			connector := &AWS{
 				orgsEnabled:            tc.orgsEnabled,
 				ssoEnabled:             tc.ssoEnabled,
 				crossAccountIAMEnabled: tc.crossAccountIAM,
-				willSyncAccountIAM:     tc.willSyncAccountIAM,
-				syncS3Buckets:          true,
 				partition:              "aws",
 				globalRegion:           "us-east-1",
 				iamClient:              &iam.Client{},
@@ -702,7 +679,6 @@ func TestS3MemberAccountListDeniedFailsSync(t *testing.T) {
 func TestS3MemberAccountAlwaysAnnounced(t *testing.T) {
 	b := &accountIAMResourceType{
 		awsClientFactory: &AWSClientFactory{iamClientMap: map[string]*iam.Client{testMemberAccountID: {}}},
-		syncS3Buckets:    true,
 	}
 	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testCallingAccountID)}
 	children, err := b.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
