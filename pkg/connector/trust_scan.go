@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -147,13 +148,18 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 // The plan, the skip decisions and the page results live in the session store,
 // so any process that serves a page of the sync sees the same state. The store
 // is cleared at the end of the sync. A ListRoles failure fails the page. A role
-// whose trust policy cannot be parsed is skipped with a warning.
+// whose trust policy cannot be parsed is skipped with a sampled warning, unless
+// every role of the page fails to parse, which fails the page.
 type trustScanSource struct {
 	crossAccount bool
 	orgsEnabled  bool
 	// needOwnAccount makes the plan read the caller account even without
 	// Organizations, so account principals can tell the own account from another.
 	needOwnAccount bool
+
+	// parseFailures counts the trust policy parse failures of this process. It
+	// is not shared between processes, so the sampling is per process.
+	parseFailures atomic.Uint64
 
 	ownIAM        iam.ListRolesAPIClient
 	orgs          awsOrgs.ListAccountsAPIClient
@@ -590,19 +596,37 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 		return scanResult{}, "", wrapAWSError(fmt.Errorf("baton-aws: iam.ListRoles failed for trust scan: %w", err))
 	}
 
+	// One role with a trust policy that cannot be parsed is skipped, so one odd
+	// record does not fail the sync. If every role with a policy on the page
+	// fails, the parser or the policy format is the likely cause, so the page
+	// fails and C1 keeps the previous data.
 	acc := newTrustAccumulator()
+	withPolicy := 0
+	var failed int
+	var firstErr error
 	for _, role := range resp.Roles {
 		if role.AssumeRolePolicyDocument == nil {
 			continue
 		}
+		withPolicy++
 		if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument), partitionOfARN(awsSdk.ToString(role.Arn))); err != nil {
-			ctxzap.Extract(ctx).Warn("baton-aws: failed to parse trust policy, skipping this role in the trust scan",
-				zap.String("role_name", awsSdk.ToString(role.RoleName)),
-				zap.String("role_arn", awsSdk.ToString(role.Arn)),
-				zap.String("account_id", account),
-				zap.Error(err),
-			)
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			if total := s.parseFailures.Add(1); shouldLogSampled(total) {
+				ctxzap.Extract(ctx).Warn("baton-aws: failed to parse trust policy, skipping this role in the trust scan",
+					zap.String("role_name", awsSdk.ToString(role.RoleName)),
+					zap.String("role_arn", awsSdk.ToString(role.Arn)),
+					zap.String("account_id", account),
+					zap.Uint64("total_occurrences", total),
+					zap.Error(err),
+				)
+			}
 		}
+	}
+	if withPolicy > 0 && failed == withPolicy {
+		return scanResult{}, "", fmt.Errorf("baton-aws: failed to parse the trust policy of all %d roles on this page of account %s: %w", failed, account, firstErr)
 	}
 
 	parents := accountParents{
@@ -653,6 +677,12 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 	}
 	token, err := nextAccount()
 	return result, token, err
+}
+
+// shouldLogSampled reports whether occurrence n (counted from 1) is logged:
+// occurrences 1, 10 and 100, then every 1000th.
+func shouldLogSampled(n uint64) bool {
+	return n == 1 || n == 10 || n == 100 || (n >= 1000 && n%1000 == 0)
 }
 
 func marshalScanState(account, marker string) (string, error) {
