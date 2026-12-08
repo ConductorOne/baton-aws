@@ -638,13 +638,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
 
-	// Both types come from one scan of the role trust policies, so they share one
-	// scan source. They register always, so a task that selects them never fails
-	// validation. Both are OptInRequired, but the SDK uses that only for capability
-	// metadata. With no type filter (a CLI run) they sync. In C1 they are opt-in
-	// only when C1 sends an explicit type list, as for organization and
-	// organizational unit. When C1 sends no list, trustGrantScope has both types on,
-	// the role emits the grants, and the SDK ingest filter drops them.
+	// Registered always; trustGrantScope skips grants to an unselected type.
 	scan := newTrustScanSource(c)
 	rs = append(rs,
 		servicePrincipalBuilder(scan),
