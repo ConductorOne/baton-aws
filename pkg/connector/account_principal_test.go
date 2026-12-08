@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"os"
 	"sort"
 	"testing"
@@ -11,6 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	orgTypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/assert"
@@ -412,12 +413,30 @@ func (c *countingOrgs) ListAccounts(context.Context, *awsOrgs.ListAccountsInput,
 	return &awsOrgs.ListAccountsOutput{}, nil
 }
 
-func TestScanAccountPrincipalsAssumeErrorFailsThePage(t *testing.T) {
+// A temporary assume error fails the page, so a short outage cannot make the
+// account external.
+func TestScanAccountPrincipalsTemporaryAssumeErrorFailsThePage(t *testing.T) {
 	clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", rootARN(testPeerAcct)))}
 	h := newScanHarness(testRoleAcct, true, true, nil, clients)
 	h.src.orgs = &namedOrgs{accounts: map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}}
 	h.src.needOwnAccount = true
-	h.assumeErr[testPeerAcct] = errors.New("connection reset")
+	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
+		&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
 	_, _, err := h.src.page(context.Background(), nil, "s1", testReader, "")
-	require.Error(t, err, "an assume error that is not AccessDenied must not hide the account")
+	require.Error(t, err, "a temporary assume error must not decide that the account is external")
+}
+
+// A permanent assume error other than AccessDenied skips the account: the account
+// principal is external and the sync does not fail.
+func TestScanAccountPrincipalsPermanentAssumeErrorIsExternal(t *testing.T) {
+	clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", rootARN(testPeerAcct)))}
+	h := newScanHarness(testRoleAcct, true, true, nil, clients)
+	h.src.orgs = &namedOrgs{accounts: map[string]string{testRoleAcct: "main", testPeerAcct: "prod"}}
+	h.src.needOwnAccount = true
+	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
+		&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "off"})
+	m, _ := principalsByID(h.drive(t, "s1"))
+	p := m[rootARN(testPeerAcct)]
+	assert.Nil(t, p.parentType)
+	assert.False(t, p.synced)
 }

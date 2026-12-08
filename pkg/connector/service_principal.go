@@ -32,17 +32,14 @@ func (o *servicePrincipalResourceType) List(ctx context.Context, parentId *v2.Re
 	if err != nil {
 		return nil, nil, err
 	}
-	rv, _, err := servicePrincipalResources(result.services)
+	rv, err := servicePrincipalResources(result.services)
 	if err != nil {
 		return nil, nil, err
-	}
-	if next == "" {
-		return rv, nil, nil
 	}
 	return rv, &resourceSdk.SyncOpResults{NextPageToken: next}, nil
 }
 
-func servicePrincipalResources(services []serviceRef) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {
+func servicePrincipalResources(services []serviceRef) ([]*v2.Resource, error) {
 	rv := make([]*v2.Resource, 0, len(services))
 	for _, s := range services {
 		// aws_service_prefix is the first label of the service host name (for
@@ -61,11 +58,11 @@ func servicePrincipalResources(services []serviceRef) ([]*v2.Resource, *resource
 			resourceSdk.WithResourceProfile(profile),
 		)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: failed to build service principal %q: %w", s.name, err)
+			return nil, fmt.Errorf("baton-aws: failed to build service principal %q: %w", s.name, err)
 		}
 		rv = append(rv, r)
 	}
-	return rv, nil, nil
+	return rv, nil
 }
 
 func (o *servicePrincipalResourceType) Entitlements(_ context.Context, _ *v2.Resource, _ resourceSdk.SyncOpAttrs) ([]*v2.Entitlement, *resourceSdk.SyncOpResults, error) {

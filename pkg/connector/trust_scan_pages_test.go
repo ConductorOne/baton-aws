@@ -3,7 +3,6 @@ package connector
 import (
 	"context"
 	"errors"
-	"net"
 	"testing"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -16,6 +15,8 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const testReader = "service_principal"
@@ -312,21 +313,26 @@ func TestTrustScanParseErrorFailsThePage(t *testing.T) {
 	assert.Empty(t, res.providers)
 }
 
-// A denial of AssumeRole skips the account. Every other error from the IAM client
-// factory fails the page, so the SDK retries it.
-func TestTrustScanAssumeErrorsFailThePageUnlessDenied(t *testing.T) {
+// A permanent assume error skips the account, as account_iam does. A temporary
+// error (one that maps to Unavailable or DeadlineExceeded) and a canceled context
+// fail the page.
+func TestTrustScanAssumeErrorClassification(t *testing.T) {
 	cases := []struct {
-		name    string
-		err     error
-		wantErr bool
+		name     string
+		err      error
+		wantSkip bool
 	}{
-		{"access denied", stsAccessDenied(), false},
-		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, false},
+		{"access denied", stsAccessDenied(), true},
+		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, true},
+		{"region disabled", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated in this region"}), true},
+		{"invalid client token", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), true},
+		{"unknown code", errors.New("boom"), true},
 		{"throttling", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"}), true},
-		{"network", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, true},
-		{"context canceled", context.Canceled, true},
-		{"unknown", errors.New("boom"), true},
+			&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"}), false},
+		{"deadline exceeded", context.DeadlineExceeded, false},
+		{"context canceled", context.Canceled, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -337,25 +343,68 @@ func TestTrustScanAssumeErrorsFailThePageUnlessDenied(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, next)
 			_, next, err = h.src.page(context.Background(), nil, "s1", testReader, next)
-			if tc.wantErr {
-				require.Error(t, err)
+			if tc.wantSkip {
+				require.NoError(t, err)
 				assert.Empty(t, next)
 				return
 			}
-			require.NoError(t, err)
+			require.Error(t, err)
 			assert.Empty(t, next)
 		})
 	}
 }
 
-// A provider of an account must not hide an assume error: scanned() returns it.
-func TestTrustScanProviderParentLookupReturnsAssumeError(t *testing.T) {
+// A throttled assume call fails the page with a code that the SDK retries.
+func TestTrustScanTemporaryAssumeErrorMapsToUnavailable(t *testing.T) {
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage()})
+	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
+		&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
+	_, next, err := h.src.page(context.Background(), nil, "s1", testReader, "")
+	require.NoError(t, err)
+	_, _, err = h.src.page(context.Background(), nil, "s1", testReader, next)
+	require.Error(t, err)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+// With a canceled context the assume error is returned, and the account is not
+// memoized as skipped.
+func TestTrustScanCanceledContextIsNotASkip(t *testing.T) {
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage()})
+	h.assumeErr[testPeerAcct] = stsAccessDenied()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	plan := &trustScanPlan{ownID: testRoleAcct, others: []string{testPeerAcct}, assumeFailed: map[string]bool{}}
+	client, err := h.src.client(ctx, plan, testPeerAcct)
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Empty(t, plan.assumeFailed)
+}
+
+// An ARN provider in a skipped account gets no parent and does not fail the page
+// of another account.
+func TestTrustScanProviderInSkippedAccountHasNoParentAndNoError(t *testing.T) {
 	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
 	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
 		map[string]*fakeListRoles{testRoleAcct: onePage(doc)})
-	h.assumeErr[testPeerAcct] = errors.New("connection reset")
+	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
+		&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "off"})
+	pages := h.drive(t, "s1")
+	got := providerByID(pages)[mustProviderID(t, peerOIDCARN)]
+	assert.Nil(t, got.parentType)
+}
+
+// A temporary assume error in the account of a provider fails the page of the
+// account that names it, so a short outage cannot change the parent.
+func TestTrustScanProviderParentLookupReturnsTemporaryAssumeError(t *testing.T) {
+	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc)})
+	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
+		&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
 	_, _, err := h.src.page(context.Background(), nil, "s1", testReader, "")
-	require.Error(t, err, "the first page reads the provider parent and must fail on a throttled account")
+	require.Error(t, err)
 }
 
 // The memo of an AccessDenied is reused: the account is tried once for the sync.
@@ -385,7 +434,7 @@ func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
 }
 
 func TestServicePrincipalProfileUsesServicePrefix(t *testing.T) {
-	rv, _, err := servicePrincipalResources([]serviceRef{{id: "service:lambda.amazonaws.com", name: "lambda.amazonaws.com"}})
+	rv, err := servicePrincipalResources([]serviceRef{{id: "service:lambda.amazonaws.com", name: "lambda.amazonaws.com"}})
 	require.NoError(t, err)
 	require.Len(t, rv, 1)
 	profile := rv[0].GetProfile().AsMap()

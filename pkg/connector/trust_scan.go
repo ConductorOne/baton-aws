@@ -11,12 +11,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
-	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // accountParents says which account resource the sync emits, so the scan can
@@ -153,10 +154,10 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 //     account_iam.go parseAssumeRole), read with GetIAMClient (the role List with
 //     an account_iam parent, role.go List).
 //
-// An account that STS refuses to assume (AccessDenied) is skipped. account_iam skips
-// an account on any assume error (CXP-862), but client() fails the page on any other
-// assume error, on purpose: a skip changes the parent of a provider, so a transient
-// error must not decide it, and the SDK retries the failed page.
+// An account that the connector cannot assume into is skipped, as the account_iam
+// and role types skip it (account_iam.go parseAssumeRole), so the scan reads the
+// same accounts as they do. The skip rule is in assumeSkipsAccount: a permanent
+// assume error skips the account, and a temporary one fails the page.
 // A ListRoles failure fails the page, as it fails the role List. A trust policy
 // that cannot be parsed fails the page too, so the sync fails and C1 keeps the
 // previous data.
@@ -174,8 +175,8 @@ type trustScanSource struct {
 	iamForAccount func(ctx context.Context, accountID string) (iam.ListRolesAPIClient, error)
 
 	// readers is the number of resource types that read each page. The cache drops
-	// a page when all of them have read it. Zero means the three types: service principal, identity provider and
-	// account principal.
+	// a page when all of them have read it. Zero means the three types
+	// service_principal, identity_provider and account_principal.
 	// If a sync selects only some of the types, a page is never read by all of
 	// them. Its cached page then stays until the next sync ID. maxPages bounds the
 	// memory of such pages.
@@ -358,45 +359,48 @@ func (p *trustScanPlan) next(current string) (string, bool) {
 	return p.others[i], true
 }
 
-// isAssumeDenied reports whether err says that STS refused to let the connector
-// assume the role of an account. Only this answer is stable: the role is missing or
-// does not trust the connector. The check reads the AWS error code directly, because
-// isAccessDeniedError treats an STS denial as a credentials failure on purpose.
-func isAssumeDenied(err error) bool {
-	var apiErr smithy.APIError
-	if !errors.As(err, &apiErr) {
+// assumeSkipsAccount reports whether an error of the assume role call means that
+// the account is skipped. An error is permanent, and so a skip, when it is
+// AccessDenied (the role is missing or does not trust the connector),
+// RegionDisabledException (STS is off in the region), or any other error that
+// wrapAWSError does not map to Unavailable or DeadlineExceeded. Those two codes are
+// the only ones that baton-sdk retries (pkg/retry/retry.go), so they are the
+// temporary errors. A temporary error is not a skip: the page fails and the SDK
+// retries it. A short outage then cannot change the parent of a provider. A
+// canceled or expired context is not a skip either.
+func assumeSkipsAccount(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	switch apiErr.ErrorCode() {
-	case errCodeAccessDenied, errCodeAccessDeniedException:
-		return true
-	}
-	return false
+	code := status.Code(wrapAWSError(err))
+	return code != codes.Unavailable && code != codes.DeadlineExceeded
 }
 
 // client returns the IAM client of an account. It returns a nil client and no error
-// when STS denies the assume role: the account is skipped for the whole sync. Any
-// other error is returned, so the page fails and the SDK retries it.
+// when the assume role call fails with a permanent error (see assumeSkipsAccount):
+// the account is skipped for the whole sync, as account_iam and the role List skip
+// it. A temporary error, or a canceled context, is returned, so the page fails and
+// the SDK retries it when the error maps to Unavailable or DeadlineExceeded.
 //
 // The answer for an account is the same for the whole sync, so the parent of a
 // provider does not depend on the page order. A working client comes from the cache
-// of the client factory. A denial comes from the assumeFailed memo of the plan.
+// of the client factory. A skip comes from the assumeFailed memo of the plan.
 func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accountID string) (iam.ListRolesAPIClient, error) {
 	if accountID == plan.ownID {
 		return s.ownIAM, nil
 	}
 	s.mu.Lock()
-	denied := plan.assumeFailed[accountID]
+	skipped := plan.assumeFailed[accountID]
 	s.mu.Unlock()
-	if denied {
+	if skipped {
 		return nil, nil
 	}
 	// The lock is not held during the assume role call. Two callers can assume the
 	// same account at the same time. The client factory caches the working client.
 	client, err := s.iamForAccount(ctx, accountID)
 	if err != nil {
-		if isAssumeDenied(err) {
-			ctxzap.Extract(ctx).Info("baton-aws: skipping account in trust scan",
+		if assumeSkipsAccount(ctx, err) {
+			ctxzap.Extract(ctx).Debug("baton-aws: skipping account in trust scan",
 				zap.String("accountId", accountID), zap.Error(err))
 			s.mu.Lock()
 			plan.assumeFailed[accountID] = true
@@ -418,8 +422,8 @@ func (s *trustScanSource) scanned(ctx context.Context, plan *trustScanPlan, acco
 }
 
 // read says whether the scan reads the roles of the account: the caller account,
-// or another account that the sync lists and can assume into. It returns an assume
-// error that is not an AccessDenied, so the page fails and the SDK retries it.
+// or another account that the sync lists and can assume into. An account that client
+// skips is not read. A temporary assume error is returned, so the page fails.
 func (s *trustScanSource) read(ctx context.Context, plan *trustScanPlan, accountID string) (bool, error) {
 	if accountID == "" {
 		return false, nil
