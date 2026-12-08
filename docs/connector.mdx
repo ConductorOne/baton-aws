@@ -255,11 +255,13 @@ To sync IAM data (like users, roles, and groups) from multiple AWS child account
 
 If you're using this setup, make sure to click **Enable support for AWS Organizations** when setting up the connector in the C1 web UI. You may also enable **Enable support for AWS IAM Identity Center** at the same time. By default, enabling Identity Center alongside Organizations syncs only Identity Center data (users, groups, permission sets, account assignments) and skips cross-account IAM. To also sync IAM users, roles, and groups — plus access keys when **Sync secrets** is enabled — from every child account in this combined mode, additionally enable **Also sync cross-account IAM when Identity Center is enabled**. This flag is off by default so existing Identity Center deployments don't suddenly require child-account `sts:AssumeRole` access.
 
-**In order to use the connector to gather IAM AWS data, you'll need to configure each sub-account to have a role with a trust policy.** There are two options here:
+**In order to use the connector to gather IAM AWS data, you'll need to configure each sub-account to have a role with a trust policy.** C1 assumes that role from the role you create below. The connector setting **IAM assume role name (child IAM accounts)** names it, and defaults to `OrganizationAccountAccessRole`. There are two options here:
 
-- Use `OrganizationAccountAccessRole`, and add the following to the management role:
+- Use `OrganizationAccountAccessRole`, and add the following to the role you create below:
 	`{ "Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "arn:aws:iam::*:role/OrganizationAccountAccessRole" }`
-- Create a new custom role by following the steps below
+- Create a role with the same name in each sub-account, set **IAM assume role name (child IAM accounts)** to that name, and allow `sts:AssumeRole` on `arn:aws:iam::*:role/<that name>` in the role you create below. The sub-account role's trust policy must name the ARN of the role you create below as its principal, with no `sts:ExternalId` condition: C1 does not send an External ID when it assumes a sub-account role. Give it the IAM permissions from [Grant permission for data sync](#grant-permission-for-data-sync). The CloudFormation tab under [Configure the AWS connector](#configure-the-aws-connector) can create these roles for you.
+
+The steps below create the role that C1 assumes in your main account.
 
 #### Get a C1-provided External ID
 
@@ -298,14 +300,14 @@ AWS [requires the use of External IDs](https://docs.aws.amazon.com/IAM/latest/Us
 
 #### Create a custom IAM role
 
-This custom role acts as a bridge, allowing C1 to securely access your child account. The trust policy you're about to create is the key to this connection.
+This custom role is the one C1 assumes in your main account. The trust policy you're about to create is the key to this connection.
 
 <Steps>
     <Step>
     Navigate to the [IAM Dashboard](https://us-east-1.console.aws.amazon.com/iamv2/home?) and select **Roles** > **Create Role**.
     </Step>
     <Step>
-    Select **Custom Trust Policy** and paste the following into the Trust Policy JSON editor, replacing `{ROOT_ID}` with the root ID from the main account and `EXTERNAL_ID_FROM_C1_INTEGRATIONS_PAGE` with the External ID you copied from C1.
+    Select **Custom Trust Policy** and paste the following into the Trust Policy JSON editor, replacing `EXTERNAL_ID_FROM_C1_INTEGRATIONS_PAGE` with the External ID you copied from C1.
 
     ```json
     {
@@ -315,7 +317,7 @@ This custom role acts as a bridge, allowing C1 to securely access your child acc
           "Sid": "Statement1",
           "Effect": "Allow",
           "Principal": {
-            "AWS": "arn:aws:iam::{ROOT_ID}:role/ConductorOneService"
+            "AWS": "arn:aws:iam::765656841499:role/ConductorOneService"
           },
           "Action": "sts:AssumeRole",
           "Condition": {
@@ -329,8 +331,8 @@ This custom role acts as a bridge, allowing C1 to securely access your child acc
     ```
 
 	**Notes on the Trust Policy:**
-	**"Action": "sts:AssumeRole"**: This is the core permission. It's the only action allowed by this policy, and it specifically allows the C1 role in your root account to temporarily assume this role in the child account. Think of it like a temporary key that only the main account can use.
-	**"Principal": "arn:aws:iam::`{ROOT\_ID}`:role/ConductorOneService"**: This is the trusted entity. It specifies that only the C1 role in your main root account is allowed to assume this role. This ensures that no other account can use this trust policy.
+	**"Action": "sts:AssumeRole"**: This is the core permission. It's the only action allowed by this policy, and it allows the C1 service role to temporarily assume this role.
+	**"Principal": "arn:aws:iam::765656841499:role/ConductorOneService"**: This is the trusted entity. It specifies that only the C1 service role is allowed to assume this role. This ensures that no other account can use this trust policy.
 	**"Condition": "sts:ExternalId"**: The External ID acts as a shared identifier between you and C1, confirming which trust relationship is being used. This helps prevent the "confused deputy" problem by ensuring the request is coming from the expected context. Learn more about [granting access using External IDs](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html).
     </Step>
     <Step>
@@ -1320,6 +1322,91 @@ resource "aws_iam_role" "ConductorOneIntegration" {
 ```
 
 After applying the Terraform configuration, enable **Sync secrets** and **Sync IAM User Console Access** in the connector settings if you want their optional data. **Sync secrets** includes member-account keys whenever cross-account IAM sync is active; with Identity Center enabled, also enable **Also sync cross-account IAM when Identity Center is enabled**. Enable **Sync SSO User Last Login** only when both Organizations support and Identity Center support are enabled.
+</Tab>
+<Tab title="CloudFormation">
+## Configure the AWS connector using CloudFormation
+
+**Use the C1 CloudFormation template to integrate your AWS instance with C1.** It creates the IAM role that C1 assumes, with the same IAM, Identity Center, and Organizations permissions as the Terraform script. In an AWS Organization, it can also create a role in every member account, so you don't have to configure each account by hand.
+
+The C1 service role is in the `aws` partition, and a role can't trust a principal in another partition. For AWS China, see [AWS China (aws-cn) partition](#aws-china-aws-cn-partition).
+
+### Step 1: Get C1-provided External ID for AWS IAM Role
+
+<Steps>
+    <Step>
+    In C1, click **Connectors** > **AWS Connector**.
+    </Step>
+    <Step>
+    Copy and save the **External ID** populated in the **External ID** field. We'll use this in Step 3.
+    </Step>
+</Steps>
+
+### Step 2: Download the CloudFormation template
+
+Download the [C1 CloudFormation template for AWS](/files/baton/aws/conductorone-aws.yaml) and save it as `conductorone-aws.yaml`.
+
+### Step 3: Choose the parameters
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `ExternalId` | (required) | The External ID from Step 1. |
+| `TrustedPrincipalArn` | `arn:aws:iam::765656841499:role/ConductorOneService` | The C1 role that can assume your role. Keep the default unless C1 support tells you otherwise. |
+| `RoleName` | `ConductorOneIntegration` | The name of the role that C1 assumes. It must not already exist in the account. |
+| `EnableProvisioning` | `true` | Set to `false` to grant only the read permissions. C1 then syncs access but can't grant, revoke, create, or delete it. |
+| `MemberRoleName` | (empty) | Leave empty for a single account. With AWS Organizations, the name of the role C1 assumes in each member account. |
+| `MemberAccountTargets` | (empty) | With AWS Organizations, a comma-separated list, with no spaces, of the organization root ID (`r-...`) or OU IDs (`ou-...`). The stack creates `MemberRoleName` in every account under them, including accounts you add later. |
+
+For AWS Organizations, deploy the stack in the management account, and choose one of these options:
+
+- **Let the template create the member roles.** Set `MemberRoleName` to a new name, such as `ConductorOneMemberRole`, and set `MemberAccountTargets`. The member roles get IAM read permissions, plus IAM write permissions when `EnableProvisioning` is `true`. Before you deploy, [activate trusted access for StackSets with AWS Organizations](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-activate-trusted-access.html). Without it, the stack fails and rolls back.
+- **Use `OrganizationAccountAccessRole`.** Set `MemberRoleName` to `OrganizationAccountAccessRole` and leave `MemberAccountTargets` empty. The template only allows C1 to assume that existing role.
+
+### Step 4: Deploy the template
+
+Use the AWS console or the AWS CLI.
+
+#### AWS console
+
+<Steps>
+    <Step>
+    In the AWS console, go to **CloudFormation** > **Stacks** > **Create stack** > **With new resources (standard)**.
+    </Step>
+    <Step>
+    Select **Upload a template file**, choose `conductorone-aws.yaml`, and click **Next**.
+    </Step>
+    <Step>
+    Enter a stack name, such as `conductorone-aws`, and the parameters from Step 3. Click **Next**.
+    </Step>
+    <Step>
+    Select **I acknowledge that AWS CloudFormation might create IAM resources with custom names**, and create the stack.
+    </Step>
+    <Step>
+    When the stack status is `CREATE_COMPLETE`, open the **Outputs** tab and copy **RoleArn**.
+    </Step>
+</Steps>
+
+#### AWS CloudShell or AWS CLI
+
+Download the template to the directory where you run the commands. Replace `<EXTERNAL_ID>` with the External ID from Step 1, and add any other parameters from Step 3 to `--parameter-overrides`.
+
+```bash
+curl -fsSLO https://www.c1.ai/docs/files/baton/aws/conductorone-aws.yaml
+aws cloudformation deploy \
+  --stack-name conductorone-aws \
+  --template-file conductorone-aws.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides ExternalId=<EXTERNAL_ID>
+aws cloudformation describe-stacks --stack-name conductorone-aws \
+  --query "Stacks[0].Outputs[?OutputKey=='RoleArn'].OutputValue" --output text
+```
+
+The last command prints the **RoleArn**. In `--parameter-overrides`, separate several `MemberAccountTargets` with commas and no spaces, such as `MemberAccountTargets=r-abcd,ou-abcd-12345678`.
+
+### Step 5: Finish the connector configuration
+
+In the C1 connector settings, paste the **RoleArn** into **Role ARN**. With AWS Organizations, enable **Enable support for AWS Organizations**, and set **IAM assume role name (child IAM accounts)** to the value of `MemberRoleName`. C1 skips any member account where it can't assume that role, so check that every account you expect appears after the first sync.
+
+Enable **Sync secrets** and **Sync IAM User Console Access** if you want their optional data. With Identity Center enabled, also enable **Also sync cross-account IAM when Identity Center is enabled** to sync IAM data from member accounts. Enable **Sync SSO User Last Login** only when both Organizations support and Identity Center support are enabled.
 </Tab>
 </Tabs>
 
