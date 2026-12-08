@@ -1358,7 +1358,7 @@ Download the [C1 CloudFormation template for AWS](/files/baton/aws/conductorone-
 
 For AWS Organizations, deploy the stack in the management account, and choose one of these options:
 
-- **Let the template create the member roles.** Set `MemberRoleName` to a new name, such as `ConductorOneMemberRole`, and set `MemberAccountTargets`. The member roles get IAM read permissions, plus IAM write permissions when `EnableProvisioning` is `true`. Before you deploy, [activate trusted access for StackSets with AWS Organizations](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-activate-trusted-access.html). Without it, the stack fails and rolls back.
+- **Let the template create the member roles.** Set `MemberRoleName` to a new name, such as `ConductorOneMemberRole`, and set `MemberAccountTargets`. The member roles get IAM read permissions, plus IAM write permissions when `EnableProvisioning` is `true`. Before you deploy, [activate trusted access for StackSets with AWS Organizations](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-activate-trusted-access.html). Without it, the stack fails and rolls back. If CloudFormation can't create the member role in one account, for example because a role with that name already exists there, the whole stack fails and rolls back.
 - **Use `OrganizationAccountAccessRole`.** Set `MemberRoleName` to `OrganizationAccountAccessRole` and leave `MemberAccountTargets` empty. The template only allows C1 to assume that existing role.
 
 ### Step 4: Deploy the template
@@ -1406,7 +1406,7 @@ The last command prints the **RoleArn**. In `--parameter-overrides`, separate se
 
 In the C1 connector settings, paste the **RoleArn** into **Role ARN**. With AWS Organizations, enable **Enable support for AWS Organizations**, and set **IAM assume role name (child IAM accounts)** to the value of `MemberRoleName`. C1 skips any member account where it can't assume that role, so check that every account you expect appears after the first sync.
 
-Enable **Sync secrets** and **Sync IAM User Console Access** if you want their optional data. With Identity Center enabled, also enable **Also sync cross-account IAM when Identity Center is enabled** to sync IAM data from member accounts. Enable **Sync SSO User Last Login** only when both Organizations support and Identity Center support are enabled.
+Enable **Sync Secrets** and **Sync IAM User Console Access** if you want their optional data. With Identity Center enabled, also enable **Also sync cross-account IAM when Identity Center is enabled** to sync IAM data from member accounts. Enable **Sync SSO User Last Login** only when both Organizations support and Identity Center support are enabled.
 </Tab>
 </Tabs>
 
