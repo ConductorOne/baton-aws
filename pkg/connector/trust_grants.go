@@ -22,12 +22,8 @@ var roleAssignmentGrantableTo = []*v2.ResourceType{
 	resourceTypeAccountPrincipal,
 }
 
-// trustGrantScope says which opt-in principal types the connector was told to
-// sync. It is built from the type filter that the connector receives. A grant to a
-// type that is not synced would point at a missing resource, so the role does not
-// emit it. This is a best effort. In hosted C1 with selective sync and no saved
-// selection, C1 sends no type filter, so the scope has all types on and the role
-// emits these grants. The SDK ingest filter then drops them and nothing is lost.
+// trustGrantScope says which opt-in principal types the sync emits, so a role
+// does not grant to a type that is not synced. With no type filter all are on.
 type trustGrantScope struct {
 	servicePrincipals bool
 	identityProviders bool

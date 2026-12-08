@@ -422,7 +422,7 @@ func TestScanAccountPrincipalsTemporaryAssumeErrorFailsThePage(t *testing.T) {
 	h.src.needOwnAccount = true
 	h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
 		&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
-	_, _, err := h.src.page(context.Background(), nil, "s1", testReader, "")
+	_, _, err := h.src.page(context.Background(), h.ss, "")
 	require.Error(t, err, "a temporary assume error must not decide that the account is external")
 }
 

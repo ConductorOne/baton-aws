@@ -27,7 +27,7 @@ func (o *identityProviderResourceType) List(ctx context.Context, parentId *v2.Re
 	if parentId != nil {
 		return nil, nil, nil
 	}
-	result, next, err := o.scan.page(ctx, opts.Session, opts.SyncID, o.resourceType.Id, opts.PageToken.Token)
+	result, next, err := o.scan.page(ctx, opts.Session, opts.PageToken.Token)
 	if err != nil {
 		return nil, nil, err
 	}
