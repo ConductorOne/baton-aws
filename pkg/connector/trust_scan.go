@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
@@ -156,8 +157,9 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 //
 // An account that the connector cannot assume into is skipped, as the account_iam
 // and role types skip it (account_iam.go parseAssumeRole), so the scan reads the
-// same accounts as they do. The skip rule is in assumeSkipsAccount: a permanent
-// assume error skips the account, and a temporary one fails the page.
+// same accounts as they do. The skip rule is in assumeSkipsAccount: the account is
+// skipped only when AWS answers with a permanent error code. A network error, a
+// throttle code, or an HTTP 5xx fails the page, so the SDK retries it.
 // A ListRoles failure fails the page, as it fails the role List. A trust policy
 // that cannot be parsed fails the page too, so the sync fails and C1 keeps the
 // previous data.
@@ -360,27 +362,36 @@ func (p *trustScanPlan) next(current string) (string, bool) {
 }
 
 // assumeSkipsAccount reports whether an error of the assume role call means that
-// the account is skipped. An error is permanent, and so a skip, when it is
-// AccessDenied (the role is missing or does not trust the connector),
-// RegionDisabledException (STS is off in the region), or any other error that
-// wrapAWSError does not map to Unavailable or DeadlineExceeded. Those two codes are
-// the only ones that baton-sdk retries (pkg/retry/retry.go), so they are the
-// temporary errors. A temporary error is not a skip: the page fails and the SDK
-// retries it. A short outage then cannot change the parent of a provider. A
-// canceled or expired context is not a skip either.
+// the account is skipped. The account is skipped only when AWS answered with a
+// permanent error code: an smithy.APIError is in the chain (AccessDenied,
+// RegionDisabledException, InvalidClientTokenId, or an unknown 4xx code) and
+// wrapAWSError does not map it to Unavailable or DeadlineExceeded. Those two codes
+// are the only ones that baton-sdk retries (pkg/retry/retry.go), so they are the
+// temporary errors (throttle codes, HTTP 5xx).
+//
+// A network error is not a skip. It has no AWS error code (DNS failure, connection
+// reset, TLS error, i/o timeout, or "exceeded maximum number of attempts" that wraps
+// one), so the account may well be reachable. The page fails and the SDK retries it,
+// so a short outage cannot drop the accounts and providers that only that account
+// names. A canceled or expired context is not a skip either.
 func assumeSkipsAccount(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	code := status.Code(wrapAWSError(err))
-	return code != codes.Unavailable && code != codes.DeadlineExceeded
+	if code == codes.Unavailable || code == codes.DeadlineExceeded {
+		return false
+	}
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr)
 }
 
 // client returns the IAM client of an account. It returns a nil client and no error
-// when the assume role call fails with a permanent error (see assumeSkipsAccount):
-// the account is skipped for the whole sync, as account_iam and the role List skip
-// it. A temporary error, or a canceled context, is returned, so the page fails and
-// the SDK retries it when the error maps to Unavailable or DeadlineExceeded.
+// when AWS answers the assume role call with a permanent error code (see
+// assumeSkipsAccount): the account is skipped for the whole sync, as account_iam and
+// the role List skip it. Any other error fails the page. A network error, which has
+// no AWS error code, is returned as Unavailable, so the SDK retries the page. A
+// canceled context is returned as it is.
 //
 // The answer for an account is the same for the whole sync, so the parent of a
 // provider does not depend on the page order. A working client comes from the cache
@@ -407,7 +418,14 @@ func (s *trustScanSource) client(ctx context.Context, plan *trustScanPlan, accou
 			s.mu.Unlock()
 			return nil, nil
 		}
-		return nil, wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
+		wrapped := wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
+		// A transport error has no AWS error code, so wrapAWSError leaves it as
+		// Unknown. Report it as Unavailable so the SDK retries the page.
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+			status.Code(wrapped) == codes.Unknown {
+			return nil, status.Error(codes.Unavailable, wrapped.Error())
+		}
+		return nil, wrapped
 	}
 	return client, nil
 }

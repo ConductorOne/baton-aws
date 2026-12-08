@@ -3,6 +3,9 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"testing"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -12,6 +15,7 @@ import (
 	orgTypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -313,9 +317,9 @@ func TestTrustScanParseErrorFailsThePage(t *testing.T) {
 	assert.Empty(t, res.providers)
 }
 
-// A permanent assume error skips the account, as account_iam does. A temporary
-// error (one that maps to Unavailable or DeadlineExceeded) and a canceled context
-// fail the page.
+// A permanent AWS error code skips the account, as account_iam does. A network
+// error, a temporary code (Unavailable or DeadlineExceeded), and a canceled
+// context fail the page.
 func TestTrustScanAssumeErrorClassification(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -328,7 +332,18 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 			&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated in this region"}), true},
 		{"invalid client token", wrapAsOperationError(sts.ServiceID, "AssumeRole",
 			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), true},
-		{"unknown code", errors.New("boom"), true},
+		{"unknown 4xx code", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), true},
+		{"plain i/o timeout", errors.New("dial tcp: i/o timeout"), false},
+		{"net op error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
+		{"retries exhausted on net error", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			fmt.Errorf("exceeded maximum number of attempts, 3, https response error: %w",
+				&net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")})), false},
+		{"503 without api error", wrapAsOperationError(sts.ServiceID, "AssumeRole",
+			&smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+				Err:      errors.New("service unavailable"),
+			}), false},
 		{"throttling", wrapAsOperationError(sts.ServiceID, "AssumeRole",
 			&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"}), false},
 		{"deadline exceeded", context.DeadlineExceeded, false},
@@ -350,6 +365,31 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Empty(t, next)
+		})
+	}
+}
+
+// A network error has no AWS error code. It fails the page as Unavailable, so the
+// SDK retries it, and the account is not memoized as skipped.
+func TestTrustScanNetworkAssumeErrorMapsToUnavailable(t *testing.T) {
+	errs := map[string]error{
+		"plain":   errors.New("dial tcp: i/o timeout"),
+		"net op":  &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no such host")},
+		"retries": wrapAsOperationError(sts.ServiceID, "AssumeRole", fmt.Errorf("exceeded maximum number of attempts, 3: %w", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("reset")})),
+		"http503": wrapAsOperationError(sts.ServiceID, "AssumeRole", &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}}, Err: errors.New("unavailable")}),
+	}
+	for name, e := range errs {
+		t.Run(name, func(t *testing.T) {
+			h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+				map[string]*fakeListRoles{testRoleAcct: onePage()})
+			h.assumeErr[testPeerAcct] = e
+			plan := &trustScanPlan{ownID: testRoleAcct, others: []string{testPeerAcct}, assumeFailed: map[string]bool{}}
+			client, err := h.src.client(context.Background(), plan, testPeerAcct)
+			require.Error(t, err)
+			assert.Nil(t, client)
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			assert.Empty(t, plan.assumeFailed)
 		})
 	}
 }
