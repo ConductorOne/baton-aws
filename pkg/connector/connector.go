@@ -349,8 +349,9 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
 
-	// The trust principal types are opt-in. The role grants to a type only when the
-	// sync emits that type; see trustGrantScope.
+	// The trust principal types are opt-in. The role skips the grants to a type
+	// when the type filter leaves the type out; see trustGrantScope for the case
+	// where the connector receives no filter.
 	trustScope := trustGrantScope{
 		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
 		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
@@ -640,10 +641,10 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	// Both types come from one scan of the role trust policies, so they share one
 	// scan source. They register always, so a task that selects them never fails
 	// validation. Both are OptInRequired, but the SDK uses that only for capability
-	// metadata. With no type filter (a CLI run) they sync. Whether they are opt-in
-	// depends on C1 sending an explicit type list, as for organization and
-	// organizational unit. trustGrantScope only skips grant work when a local
-	// --sync-resource-types leaves the types out.
+	// metadata. With no type filter (a CLI run) they sync. In C1 they are opt-in
+	// only when C1 sends an explicit type list, as for organization and
+	// organizational unit. When C1 sends no list, trustGrantScope has both types on,
+	// the role emits the grants, and the SDK ingest filter drops them.
 	scan := newTrustScanSource(c)
 	rs = append(rs,
 		servicePrincipalBuilder(scan),

@@ -236,7 +236,7 @@ func TestTrustScanCaseVariantsMatchGrantIDs(t *testing.T) {
 	require.Len(t, pages, 1)
 	require.Len(t, pages[0].result.services, 1)
 	assert.Equal(t, "lambda.amazonaws.com", pages[0].result.services[0].name, "display name is the lower-case name")
-	resources, _, err := servicePrincipalResources(pages[0].result.services)
+	resources, err := servicePrincipalResources(pages[0].result.services)
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 
@@ -290,7 +290,7 @@ func TestIdentityProviderResources(t *testing.T) {
 			parentType: resourceTypeAccountIam, parentAccountID: testRoleAcct},
 		{providerRef: providerRef{id: "federated:accounts.google.com", kind: providerKindOIDC, name: "accounts.google.com"}},
 	}
-	resources, _, err := identityProviderResources(providers)
+	resources, err := identityProviderResources(providers)
 	require.NoError(t, err)
 	require.Len(t, resources, 2)
 
@@ -316,7 +316,7 @@ func TestIdentityProviderResources(t *testing.T) {
 }
 
 func TestServicePrincipalResources(t *testing.T) {
-	resources, _, err := servicePrincipalResources([]serviceRef{{id: "service:lambda.amazonaws.com", name: "lambda.amazonaws.com"}})
+	resources, err := servicePrincipalResources([]serviceRef{{id: "service:lambda.amazonaws.com", name: "lambda.amazonaws.com"}})
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	r := resources[0]

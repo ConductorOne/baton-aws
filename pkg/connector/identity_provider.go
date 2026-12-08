@@ -9,8 +9,7 @@ import (
 )
 
 // identityProviderResourceType lists the SAML and OIDC identity providers that
-// role trust policies name. It reads no provider through the IAM API, so it needs
-// no new permission. The grants to the roles live on the role resource type.
+// role trust policies name. It reads no provider through the IAM API. The grants to the roles live on the role resource type.
 type identityProviderResourceType struct {
 	resourceType *v2.ResourceType
 	scan         *trustScanSource
@@ -32,17 +31,14 @@ func (o *identityProviderResourceType) List(ctx context.Context, parentId *v2.Re
 	if err != nil {
 		return nil, nil, err
 	}
-	rv, _, err := identityProviderResources(result.providers)
+	rv, err := identityProviderResources(result.providers)
 	if err != nil {
 		return nil, nil, err
-	}
-	if next == "" {
-		return rv, nil, nil
 	}
 	return rv, &resourceSdk.SyncOpResults{NextPageToken: next}, nil
 }
 
-func identityProviderResources(providers []scannedProvider) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {
+func identityProviderResources(providers []scannedProvider) ([]*v2.Resource, error) {
 	rv := make([]*v2.Resource, 0, len(providers))
 	for _, p := range providers {
 		profile := map[string]interface{}{
@@ -56,17 +52,17 @@ func identityProviderResources(providers []scannedProvider) ([]*v2.Resource, *re
 		if p.parentType != nil {
 			parent, err := resourceSdk.NewResourceID(p.parentType, p.parentAccountID)
 			if err != nil {
-				return nil, nil, fmt.Errorf("baton-aws: failed to build parent of identity provider %q: %w", p.id, err)
+				return nil, fmt.Errorf("baton-aws: failed to build parent of identity provider %q: %w", p.id, err)
 			}
 			opts = append(opts, resourceSdk.WithParentResourceID(parent))
 		}
 		r, err := resourceSdk.NewAppResource(p.name, resourceTypeIdentityProvider, p.id, nil, opts...)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: failed to build identity provider %q: %w", p.id, err)
+			return nil, fmt.Errorf("baton-aws: failed to build identity provider %q: %w", p.id, err)
 		}
 		rv = append(rv, r)
 	}
-	return rv, nil, nil
+	return rv, nil
 }
 
 func (o *identityProviderResourceType) Entitlements(_ context.Context, _ *v2.Resource, _ resourceSdk.SyncOpAttrs) ([]*v2.Entitlement, *resourceSdk.SyncOpResults, error) {
