@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -18,8 +19,11 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
+	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -650,4 +654,123 @@ func assertNoSkipStored(t *testing.T, ss *memorySessionStore, accountID string) 
 func (h *scanHarness) readAll(t *testing.T) []scanPage {
 	t.Helper()
 	return h.drive(t, "")
+}
+
+// logCapture is a zapcore.Core that keeps the entries it receives. The
+// zaptest/observer package is not vendored, so the tests use this instead.
+type logCapture struct {
+	zapcore.LevelEnabler
+	mu      *sync.Mutex
+	entries *[]zapcore.Entry
+	fields  *[][]zapcore.Field
+}
+
+func newLogCapture() (*logCapture, *[]zapcore.Entry, *[][]zapcore.Field) {
+	var entries []zapcore.Entry
+	var fields [][]zapcore.Field
+	return &logCapture{LevelEnabler: zapcore.DebugLevel, mu: &sync.Mutex{}, entries: &entries, fields: &fields}, &entries, &fields
+}
+
+func (c *logCapture) With([]zapcore.Field) zapcore.Core { return c }
+func (c *logCapture) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(e, c)
+}
+func (c *logCapture) Write(e zapcore.Entry, f []zapcore.Field) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	*c.entries = append(*c.entries, e)
+	*c.fields = append(*c.fields, f)
+	return nil
+}
+func (c *logCapture) Sync() error { return nil }
+
+func TestTrustScanParseErrorGuard(t *testing.T) {
+	good := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	const own = "111111111111"
+	scan := func(t *testing.T, docs ...*string) (*scanHarness, scanResult, error) {
+		t.Helper()
+		page := iam.ListRolesOutput{}
+		for _, d := range docs {
+			page.Roles = append(page.Roles, iamTypes.Role{AssumeRolePolicyDocument: d})
+		}
+		roles := &fakeListRoles{pages: map[string]iam.ListRolesOutput{"": page}}
+		h := newScanHarness(own, true, false, nil, map[string]*fakeListRoles{own: roles})
+		res, _, err := h.src.page(context.Background(), h.ss, "")
+		return h, res, err
+	}
+	str := awsSdk.String
+
+	t.Run("one bad role among good roles is skipped", func(t *testing.T) {
+		_, res, err := scan(t, str(good), str("not json"), str(good))
+		require.NoError(t, err)
+		require.Len(t, res.services, 1)
+		assert.Equal(t, "service:lambda.amazonaws.com", res.services[0].id)
+	})
+
+	t.Run("every role bad fails the page and stores nothing", func(t *testing.T) {
+		h, _, err := scan(t, str("not json"), str("{bad"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "all 2 roles on this page of account "+own)
+		require.NotNil(t, errors.Unwrap(err), "the first parse error is wrapped")
+		for k := range h.ss.data {
+			assert.NotContains(t, k, trustScanPageKeyPrefix, "a failed page is not stored")
+		}
+	})
+
+	t.Run("a page with one role that fails to parse fails", func(t *testing.T) {
+		_, _, err := scan(t, str("not json"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "all 1 roles")
+	})
+
+	t.Run("roles without a policy document do not count", func(t *testing.T) {
+		_, res, err := scan(t, nil, str("not json"), str(good), nil)
+		require.NoError(t, err, "one parsed role and one bad role: the page succeeds")
+		require.Len(t, res.services, 1)
+
+		_, _, err = scan(t, nil, str("not json"), nil)
+		require.Error(t, err, "the only role with a policy is bad")
+		assert.Contains(t, err.Error(), "all 1 roles")
+
+		_, res, err = scan(t, nil, nil)
+		require.NoError(t, err, "no role has a policy")
+		assert.Empty(t, res.services)
+	})
+}
+
+func TestShouldLogSampled(t *testing.T) {
+	logged := map[uint64]bool{1: true, 10: true, 100: true}
+	for n := uint64(1000); n <= 10000; n += 1000 {
+		logged[n] = true
+	}
+	for n := uint64(1); n <= 10000; n++ {
+		assert.Equal(t, logged[n], shouldLogSampled(n), "occurrence %d", n)
+	}
+}
+
+func TestTrustScanParseWarnIsSampled(t *testing.T) {
+	good := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	const own = "111111111111"
+	docs := []string{good}
+	for i := 0; i < 120; i++ {
+		docs = append(docs, "not json")
+	}
+	h := newScanHarness(own, true, false, nil, map[string]*fakeListRoles{own: onePage(docs...)})
+	core, entries, fields := newLogCapture()
+	ctx := ctxzap.ToContext(context.Background(), zap.New(core))
+	_, _, err := h.src.page(ctx, h.ss, "")
+	require.NoError(t, err)
+
+	var totals []int64
+	for i, e := range *entries {
+		if e.Level != zapcore.WarnLevel {
+			continue
+		}
+		for _, f := range (*fields)[i] {
+			if f.Key == "total_occurrences" {
+				totals = append(totals, f.Integer)
+			}
+		}
+	}
+	assert.Equal(t, []int64{1, 10, 100}, totals)
 }
