@@ -459,7 +459,7 @@ Next, you will create an inline policy to define the specific data this role can
     * iam:ListGroups: Allows C1 to retrieve a list of all IAM groups.
     * iam:ListRoles: Allows C1 to retrieve a list of all IAM roles.
     * iam:GetGroup: Required to see which users belong to which groups. ListGroups only provides the group names, while GetGroup identifies the specific members.
-    * iam:GetRole: Not used to sync roles or their grants. You can remove it from the policy.
+    * iam:GetRole: Not used to sync roles or their grants. You can remove it from the policy, unless you run connector v0.8.1 or earlier.
 
     **Access key activity** These permissions populate `access_key_last_used` on each IAM user. Enable **Sync secrets** to also sync each key as its own secret resource with status and per-key activity. For Organizations sync, the assumed role in every member account needs these permissions so member-account keys are included.
 
@@ -779,7 +779,7 @@ The permissions policy below is broken into several sections to align with these
 	This group of permissions is the minimum required for C1 to discover and sync your Identity Center users, groups, and permission sets. These are strictly read-only permissions.
 	- `iam:CreateUser`: This permission is required to provision IAM user accounts.
 	- `iam:List..., iam:GetGroup`: These are standard IAM permissions for listing and retrieving users, groups, and roles. They are necessary to identify resources within your AWS account. `iam:GetGroup` provides the members of a group.
-	- `iam:GetRole`: Not used to sync roles or their grants. Keep it if C1 provisions permission set assignments.
+	- `iam:GetRole`: Not used to sync roles or their grants. Keep it if C1 provisions permission set assignments, or if you run connector v0.8.1 or earlier.
 	- `identitystore:List...`: These permissions are specific to AWS IAM Identity Center. They allow C1 to list and read information about your users and groups as they are defined within the Identity Center.
 	- `organizations:ListAccounts`: This permission allows C1 to list all accounts within your AWS Organization.
 	- `organizations:DescribeOrganization`: Not currently used by the connector; included for parity with the rest of this policy and to reserve it in case it's needed in the future.
