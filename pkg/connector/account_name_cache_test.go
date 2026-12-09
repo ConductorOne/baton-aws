@@ -32,20 +32,18 @@ func (m *memorySessionStore) Get(_ context.Context, key string, _ ...sessions.Se
 	return val, ok, nil
 }
 
+// GetMany leaves a missing key out of the result. The third return value holds
+// the keys that the store did not process (a size limit), as in the real store.
 func (m *memorySessionStore) GetMany(_ context.Context, keys []string, _ ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make(map[string][]byte)
-	var missing []string
 	for _, key := range keys {
-		val, ok := m.data[key]
-		if !ok {
-			missing = append(missing, key)
-			continue
+		if val, ok := m.data[key]; ok {
+			out[key] = val
 		}
-		out[key] = val
 	}
-	return out, missing, nil
+	return out, nil, nil
 }
 
 func (m *memorySessionStore) Set(_ context.Context, key string, value []byte, _ ...sessions.SessionStoreOption) error {

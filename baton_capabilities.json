@@ -610,6 +610,15 @@
             "permissions": [
               {
                 "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
               }
             ]
           }
@@ -622,6 +631,15 @@
         "permissions": [
           {
             "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
           }
         ]
       },
@@ -1007,6 +1025,15 @@
             "permissions": [
               {
                 "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
               }
             ]
           }
@@ -1019,6 +1046,15 @@
         "permissions": [
           {
             "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
           }
         ]
       },

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -18,6 +19,7 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
+	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -561,17 +563,87 @@ func TestTrustScanStoreErrorFailsThePage(t *testing.T) {
 	assert.Zero(t, own.calls)
 }
 
-// Without a store the scan still works, with no caching.
-func TestTrustScanNilStoreScansWithoutCaching(t *testing.T) {
-	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
-	own := onePage(lambda)
+// Without a store the page fails. The scan keeps its plan, skips and page
+// results in the store, so it does not run without one.
+func TestTrustScanNilStoreFailsThePage(t *testing.T) {
+	own := onePage()
 	h := newScanHarness("", false, false, nil, map[string]*fakeListRoles{"": own})
-	for i := 0; i < 2; i++ {
-		res, _, err := h.src.page(context.Background(), nil, "")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"service:lambda.amazonaws.com"}, serviceIDs([]scanPage{{result: res}}))
+	_, _, err := h.src.page(context.Background(), nil, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trust scan requires a session store")
+	assert.Zero(t, own.calls)
+
+	_, _, err = h.src.scanPage(context.Background(), nil, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trust scan requires a session store")
+
+	_, err = trustScanIsSkipped(context.Background(), nil, "111111111111")
+	require.Error(t, err)
+	require.Error(t, trustScanSetSkipped(context.Background(), nil, "111111111111"))
+	_, err = trustScanSkipped(context.Background(), nil, []string{"111111111111"})
+	require.Error(t, err)
+}
+
+// countingSessionStore counts the reads of the skip keys.
+type countingSessionStore struct {
+	*memorySessionStore
+	skipGets     int
+	skipGetManys int
+}
+
+func (c *countingSessionStore) Get(ctx context.Context, key string, opt ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	if strings.HasPrefix(key, trustScanSkipKeyPrefix) {
+		c.skipGets++
 	}
-	assert.Equal(t, 2, own.calls)
+	return c.memorySessionStore.Get(ctx, key, opt...)
+}
+
+func (c *countingSessionStore) GetMany(ctx context.Context, keys []string, opt ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
+	for _, k := range keys {
+		if strings.HasPrefix(k, trustScanSkipKeyPrefix) {
+			c.skipGetManys++
+			break
+		}
+	}
+	return c.memorySessionStore.GetMany(ctx, keys, opt...)
+}
+
+// A page with providers of several accounts reads the skip keys with one batched
+// read, and an account with no stored decision goes through the client once.
+func TestTrustScanPageReadsSkipKeysInOneBatch(t *testing.T) {
+	ownOIDCARN := "arn:aws:iam::" + testRoleAcct + ":oidc-provider/own.example.com"
+	peerSAMLARN := "arn:aws:iam::" + testPeerAcct + ":saml-provider/Peer"
+	doc := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN, ownOIDCARN))
+	doc2 := trustDoc(t, fedStmt("sts:AssumeRoleWithSAML", peerSAMLARN, otherSAMLARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc, doc2), testPeerAcct: onePage(), testOtherAcct: onePage()})
+	h.assumeErr[testOtherAcct] = stsAccessDenied()
+	store := &countingSessionStore{memorySessionStore: newMemorySessionStore()}
+
+	_, _, err := h.src.scanPage(context.Background(), store, "")
+	require.NoError(t, err)
+	assert.Equal(t, 1, store.skipGetManys)
+	assert.Equal(t, 0, store.skipGets)
+	assert.Equal(t, 1, h.assumed[testPeerAcct])
+	assert.Equal(t, 1, h.assumed[testOtherAcct])
+
+	// The skip decision of the other account is stored: the next page does not
+	// assume into it again.
+	_, _, err = h.src.scanPage(context.Background(), store, "")
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.assumed[testOtherAcct])
+	assert.Equal(t, 2, h.assumed[testPeerAcct])
+}
+
+// A role with no trust policy is skipped.
+func TestTrustScanRoleWithoutTrustPolicyIsSkipped(t *testing.T) {
+	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
+	page := rolesPage("", lambda)
+	page.Roles = append(page.Roles, iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::111111111111:role/none")})
+	h := newScanHarness("", false, false, nil, map[string]*fakeListRoles{"": {pages: map[string]iam.ListRolesOutput{"": page}}})
+	res, _, err := h.src.page(context.Background(), h.ss, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"service:lambda.amazonaws.com"}, serviceIDs([]scanPage{{result: res}}))
 }
 
 // A page result survives the JSON round trip with no loss.
