@@ -576,12 +576,6 @@ func TestTrustScanNilStoreFailsThePage(t *testing.T) {
 	_, _, err = h.src.scanPage(context.Background(), nil, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "trust scan requires a session store")
-
-	_, err = trustScanIsSkipped(context.Background(), nil, "111111111111")
-	require.Error(t, err)
-	require.Error(t, trustScanSetSkipped(context.Background(), nil, "111111111111"))
-	_, err = trustScanSkipped(context.Background(), nil, []string{"111111111111"})
-	require.Error(t, err)
 }
 
 // countingSessionStore counts the reads of the skip keys.
@@ -592,7 +586,7 @@ type countingSessionStore struct {
 }
 
 func (c *countingSessionStore) Get(ctx context.Context, key string, opt ...sessions.SessionStoreOption) ([]byte, bool, error) {
-	if strings.HasPrefix(key, trustScanSkipKeyPrefix) {
+	if strings.HasPrefix(key, accountAssumeKeyPrefix) {
 		c.skipGets++
 	}
 	return c.memorySessionStore.Get(ctx, key, opt...)
@@ -600,7 +594,7 @@ func (c *countingSessionStore) Get(ctx context.Context, key string, opt ...sessi
 
 func (c *countingSessionStore) GetMany(ctx context.Context, keys []string, opt ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
 	for _, k := range keys {
-		if strings.HasPrefix(k, trustScanSkipKeyPrefix) {
+		if strings.HasPrefix(k, accountAssumeKeyPrefix) {
 			c.skipGetManys++
 			break
 		}
@@ -623,16 +617,15 @@ func TestTrustScanPageReadsSkipKeysInOneBatch(t *testing.T) {
 	_, _, err := h.src.scanPage(context.Background(), store, "")
 	require.NoError(t, err)
 	assert.Equal(t, 1, store.skipGetManys)
-	assert.Equal(t, 0, store.skipGets)
+	assert.Equal(t, 2, store.skipGets, "one read before each of the two writes")
 	assert.Equal(t, 1, h.assumed[testPeerAcct])
 	assert.Equal(t, 1, h.assumed[testOtherAcct])
 
-	// The skip decision of the other account is stored: the next page does not
-	// assume into it again.
+	// The decisions are stored: the next page does not assume into either account.
 	_, _, err = h.src.scanPage(context.Background(), store, "")
 	require.NoError(t, err)
 	assert.Equal(t, 1, h.assumed[testOtherAcct])
-	assert.Equal(t, 2, h.assumed[testPeerAcct])
+	assert.Equal(t, 1, h.assumed[testPeerAcct])
 }
 
 // A role with no trust policy is skipped.
@@ -700,8 +693,8 @@ func mustScanAccount(t *testing.T, token string) string {
 
 func assertNoSkipStored(t *testing.T, ss *memorySessionStore, accountID string) {
 	t.Helper()
-	_, ok, _ := ss.Get(context.Background(), trustScanSkipKeyPrefix+accountID)
-	assert.False(t, ok, "no skip is stored for account %s", accountID)
+	_, ok, _ := ss.Get(context.Background(), accountAssumeKeyPrefix+accountID)
+	assert.False(t, ok, "no decision is stored for account %s", accountID)
 }
 
 // readAll reads every page of one sync through the given store.
