@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,4 +242,42 @@ func TestStoreAccountAssumeKeepsStoredDecision(t *testing.T) {
 	d, err = storeAccountAssume(context.Background(), nil, testPeerAcct, assumeSkip)
 	require.NoError(t, err)
 	assert.Equal(t, assumeSkip, d, "a nil store returns the decision as given")
+}
+
+// racingStore stores an ok decision right after the first read of the key, as
+// if another caller decided between the read and the write.
+type racingStore struct {
+	*memorySessionStore
+	key   string
+	reads int
+}
+
+func (r *racingStore) Get(ctx context.Context, key string, opt ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	val, ok, err := r.memorySessionStore.Get(ctx, key, opt...)
+	if key == r.key {
+		r.reads++
+		if r.reads == 1 {
+			if err := session.SetJSON(ctx, r.memorySessionStore, key, assumeOK); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return val, ok, err
+}
+
+// When the own assume fails but another caller stored ok first, the account is
+// emitted and no skip is logged.
+func TestAccountAssumeSyncRaceStoredOKWinsWithoutSkipLog(t *testing.T) {
+	a := newAssumeSetup(t, stsAccessDenied())
+	store := &racingStore{memorySessionStore: newMemorySessionStore(), key: accountAssumeKey(testPeerAcct)}
+	var buf bytes.Buffer
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zapcore.InfoLevel)
+	ctx := ctxzap.ToContext(context.Background(), zap.New(core))
+	identity := &sts.GetCallerIdentityOutput{Account: awsSdk.String(testRoleAcct)}
+
+	children, err := a.iam.parseAssumeRole(ctx, store, identity, types.Account{Id: awsSdk.String(testPeerAcct)})
+	require.NoError(t, err)
+	assert.NotEmpty(t, children)
+	assert.Equal(t, assumeOK, storedDecision(t, store, testPeerAcct))
+	assert.NotContains(t, buf.String(), "Skipping account in Organizations")
 }
