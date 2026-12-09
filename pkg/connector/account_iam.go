@@ -160,10 +160,13 @@ func (o *accountIAMResourceType) parseAssumeRole(
 			if err != nil {
 				return nil, err
 			}
-			if assumeErr != nil {
-				l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
-			}
 			if decision == assumeSkip {
+				if assumeErr != nil {
+					l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
+				} else {
+					l.Info("Skipping account in Organizations", zap.String("accountId", accountID),
+						zap.String("reason", "the assume decision of this sync is skip"))
+				}
 				return nil, nil
 			}
 		}
