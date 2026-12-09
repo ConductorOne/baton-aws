@@ -184,7 +184,8 @@ type trustPrincipals struct {
 	webIdentityFederated []string
 }
 
-// extractTrustPrincipalsByKind parses a raw (URL-encoded) IAM trust policy and
+// extractTrustPrincipalsByKind parses an IAM trust policy, either raw (URL-encoded,
+// as IAM returns it) or decoded JSON (as the role profile stores it), and
 // returns the principals of Allow statements by kind and by action pairing (see
 // trustPrincipals). It is the single trust policy parser; the grant path and
 // the NHI classifier both use it.
