@@ -15,8 +15,6 @@ import (
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
 // opStub is the response for one IAM operation: an error, or a result.
@@ -144,53 +142,21 @@ func TestRoleGrants_TrustPolicyFromProfile_NoGetRoleCall(t *testing.T) {
 	require.Zero(t, calls.get("GetRole"), "Grants must not call iam:GetRole")
 }
 
-// A role with no trust policy in its profile has no trust grants, and that is not
-// an error. Every IAM role has a trust policy, so the connector logs a sampled Warn.
-func TestRoleGrants_NoTrustPolicyInProfile_NoTrustGrants(t *testing.T) {
+// Every IAM role has a trust policy, so a role with no trust policy in its
+// profile fails the sync. C1 then keeps the previous trust grants.
+func TestRoleGrants_NoTrustPolicyInProfile_IsError(t *testing.T) {
 	client, calls := iamClientByOperation(map[string]opStub{
 		"ListRoles": {result: listRolesOutput(nil)},
 	})
-	o := iamRoleBuilder(client, nil, false, false)
-	core, logs := newLogRecorder()
+	o := iamRoleBuilder(client, nil, true, false)
 
-	grants, _, err := o.Grants(ctxWithLogger(zap.New(core)), listOneRole(t, o), resourceSdk.SyncOpAttrs{})
-	require.NoError(t, err)
-	require.Empty(t, grants)
+	grants, _, err := o.Grants(context.Background(), listOneRole(t, o), resourceSdk.SyncOpAttrs{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "arn:aws:iam::"+testRoleAcct+":role/target")
+	require.Contains(t, err.Error(), "no trust policy in its profile")
+	require.Nil(t, grants)
 	require.Zero(t, calls.get("GetRole"))
-
-	var warns []recordedEntry
-	for _, e := range logs.All() {
-		if e.Level == zapcore.WarnLevel {
-			warns = append(warns, e)
-		}
-	}
-	require.Len(t, warns, 1)
-	require.Contains(t, warns[0].Message, "no trust policy in its profile")
-	require.EqualValues(t, 1, warns[0].ContextMap()["total_occurrences"])
-}
-
-// The missing trust policy warning is sampled: occurrences 1 and 10 of 20 are logged.
-func TestRoleGrants_NoTrustPolicyInProfile_WarningIsSampled(t *testing.T) {
-	client, _ := iamClientByOperation(map[string]opStub{
-		"ListRoles": {result: listRolesOutput(nil)},
-	})
-	o := iamRoleBuilder(client, nil, false, false)
-	resource := listOneRole(t, o)
-	core, logs := newLogRecorder()
-	ctx := ctxWithLogger(zap.New(core))
-
-	for range 20 {
-		_, _, err := o.Grants(ctx, resource, resourceSdk.SyncOpAttrs{})
-		require.NoError(t, err)
-	}
-
-	var occurrences []any
-	for _, e := range logs.All() {
-		if e.Level == zapcore.WarnLevel {
-			occurrences = append(occurrences, e.ContextMap()["total_occurrences"])
-		}
-	}
-	require.Equal(t, []any{int64(1), int64(10)}, occurrences)
+	require.Zero(t, calls.get("ListAttachedRolePolicies"))
 }
 
 // A trust policy that cannot be parsed fails the sync, so C1 keeps the previous

@@ -6,7 +6,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"sync/atomic"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -36,10 +35,6 @@ type roleResourceType struct {
 
 	// syncResourceTags gates the per-role iam:ListRoleTags call. See tags.go.
 	syncResourceTags bool
-
-	// missingTrustPolicy counts roles with no trust policy in their profile, so
-	// that the warning is sampled (review rule L7).
-	missingTrustPolicy atomic.Int64
 
 	// skips adds up skipped trust principals for each sync, for the log.
 	skips *syncSkips
@@ -189,32 +184,26 @@ func (o *roleResourceType) Grants(
 		trustDoc := roleTrustPolicyFromProfile(resource)
 		if trustDoc == "" {
 			// Every IAM role has a trust policy, and ListRoles returns it. A missing
-			// value means that the stored role data is not complete.
-			// Log occurrences 1, 10 and 100, then every 1000 (review rule L7).
-			if n := o.missingTrustPolicy.Add(1); n == 1 || n == 10 || n == 100 || n%1000 == 0 {
-				l.Warn("baton-aws: role has no trust policy in its profile, no trust grants for this role",
-					zap.String("role_arn", resource.Id.Resource),
-					zap.Int64("total_occurrences", n),
-				)
-			}
-		} else {
-			// A trust policy that cannot be parsed fails the sync, so C1 keeps the
-			// previous data and does not revoke the trust grants of this role.
-			tp, err := extractTrustPrincipalsByKind(trustDoc)
-			if err != nil {
-				return nil, nil, fmt.Errorf("baton-aws: failed to parse trust policy for role %s: %w", resource.Id.Resource, err)
-			}
-			trustGrants, skips := grantsForTrust(resource, tp)
-			grants = append(grants, trustGrants...)
-			if skips.total() > 0 {
-				l.Debug("baton-aws: skipped trust principals for role",
-					zap.String("role_arn", resource.Id.Resource),
-					zap.Int(skipWildcard, skips.Wildcard),
-					zap.Int(skipUnsupported, skips.Unsupported),
-				)
-			}
-			o.skips.forSync(opts.SyncID).record(ctx, skips)
+			// value means that the stored role data is not complete. Fail the sync,
+			// so C1 keeps the previous data and does not revoke the trust grants.
+			return nil, nil, fmt.Errorf("baton-aws: role %s has no trust policy in its profile", resource.Id.Resource)
 		}
+		// A trust policy that cannot be parsed fails the sync, so C1 keeps the
+		// previous data and does not revoke the trust grants of this role.
+		tp, err := extractTrustPrincipalsByKind(trustDoc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("baton-aws: failed to parse trust policy for role %s: %w", resource.Id.Resource, err)
+		}
+		trustGrants, skips := grantsForTrust(resource, tp)
+		grants = append(grants, trustGrants...)
+		if skips.total() > 0 {
+			l.Debug("baton-aws: skipped trust principals for role",
+				zap.String("role_arn", resource.Id.Resource),
+				zap.Int(skipWildcard, skips.Wildcard),
+				zap.Int(skipUnsupported, skips.Unsupported),
+			)
+		}
+		o.skips.forSync(opts.SyncID).record(ctx, skips)
 	}
 
 	// The attached-policy lookup emits cross-type iam_policy "attached" grants (a sync
