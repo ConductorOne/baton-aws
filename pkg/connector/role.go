@@ -184,45 +184,31 @@ func (o *roleResourceType) Grants(
 
 	var grants []*v2.Grant
 	if opts.PageToken.Token == "" {
-		roleResp, err := iamClient.GetRole(ctx, &iam.GetRoleInput{
-			RoleName: awsSdk.String(roleName),
-		})
+		// The trust policy comes from the role profile. List stores it there from the
+		// ListRoles response (roleProfile), so Grants makes no iam:GetRole call.
+		trustDoc := roleTrustPolicyFromProfile(resource)
+		if trustDoc == "" {
+			// Every IAM role has a trust policy, and ListRoles returns it. A missing
+			// value means that the stored role data is not complete. Fail the sync,
+			// so C1 keeps the previous data and does not revoke the trust grants.
+			return nil, nil, fmt.Errorf("baton-aws: role %s has no trust policy in its profile", resource.Id.Resource)
+		}
+		// A trust policy that cannot be parsed fails the sync, so C1 keeps the
+		// previous data and does not revoke the trust grants of this role.
+		tp, err := extractTrustPrincipalsByKind(trustDoc)
 		if err != nil {
-			l.Warn("baton-aws: failed to get role details, skipping grants for this role",
-				zap.String("role_name", roleName),
-				zap.Error(err),
+			return nil, nil, fmt.Errorf("baton-aws: failed to parse trust policy for role %s: %w", resource.Id.Resource, err)
+		}
+		trustGrants, skips := grantsForTrust(resource, tp, o.grantScope)
+		grants = append(grants, trustGrants...)
+		if skips.total() > 0 {
+			l.Debug("baton-aws: skipped trust principals for role",
+				zap.String("role_arn", resource.Id.Resource),
+				zap.Int(skipWildcard, skips.Wildcard),
+				zap.Int(skipUnsupported, skips.Unsupported),
 			)
-			return nil, nil, nil
 		}
-
-		if roleResp == nil || roleResp.Role == nil {
-			l.Warn("baton-aws: GetRole returned empty role", zap.String("role_name", roleName))
-			return nil, nil, nil
-		}
-
-		if roleResp.Role.AssumeRolePolicyDocument != nil {
-			tp, err := extractTrustPrincipalsByKind(
-				awsSdk.ToString(roleResp.Role.AssumeRolePolicyDocument),
-			)
-			if err != nil {
-				l.Warn("baton-aws: failed to parse trust policy, skipping grants for this role",
-					zap.String("role_name", roleName),
-					zap.String("role_arn", resource.Id.Resource),
-					zap.Error(err),
-				)
-			} else {
-				trustGrants, skips := grantsForTrust(resource, tp, o.grantScope)
-				grants = append(grants, trustGrants...)
-				if skips.total() > 0 {
-					l.Debug("baton-aws: skipped trust principals for role",
-						zap.String("role_arn", resource.Id.Resource),
-						zap.Int(skipWildcard, skips.Wildcard),
-						zap.Int(skipUnsupported, skips.Unsupported),
-					)
-				}
-				o.skips.forSync(opts.SyncID).record(ctx, skips)
-			}
-		}
+		o.skips.forSync(opts.SyncID).record(ctx, skips)
 	}
 
 	// The attached-policy lookup emits cross-type iam_policy "attached" grants (a sync
@@ -253,6 +239,15 @@ func (o *roleResourceType) Grants(
 	}
 
 	return grants, nil, nil
+}
+
+// roleTrustPolicyFromProfile returns the trust policy document that List stored in
+// the role profile. List stores the profile on the resource, not on the role
+// trait. resourceSdk.GetProfile reads the resource profile first, then the trait
+// profiles. It returns an empty string when the profile has no trust policy.
+func roleTrustPolicyFromProfile(resource *v2.Resource) string {
+	doc, _ := resourceSdk.GetProfileStringValue(resourceSdk.GetProfile(resource), roleTrustPolicyProfileField)
+	return doc
 }
 
 func iamRoleBuilder(iamClient *iam.Client, awsClientFactory *AWSClientFactory, syncIAMPolicyGrants bool, syncResourceTags bool) *roleResourceType {
@@ -293,13 +288,18 @@ func roleProfile(ctx context.Context, role iamTypes.Role) map[string]interface{}
 		profile[roleMaxSessionDurationProfileField] = awsSdk.ToInt32(role.MaxSessionDuration)
 	}
 	if role.AssumeRolePolicyDocument != nil {
-		document, err := awspolicy.DecodePolicyDocument(awsSdk.ToString(role.AssumeRolePolicyDocument))
+		raw := awsSdk.ToString(role.AssumeRolePolicyDocument)
+		document, err := awspolicy.DecodePolicyDocument(raw)
 		if err != nil {
-			ctxzap.Extract(ctx).Warn("baton-aws: failed to decode role trust policy, omitting it from the role profile",
+			// Keep the raw document. Grants reads the trust policy from this field and
+			// returns the decode error, so the trust grants are not dropped silently.
+			ctxzap.Extract(ctx).Debug("baton-aws: failed to decode role trust policy, storing the raw document in the role profile",
 				zap.String("role_arn", awsSdk.ToString(role.Arn)),
 				zap.Error(err),
 			)
-		} else if document != "" {
+			document = raw
+		}
+		if document != "" {
 			profile[roleTrustPolicyProfileField] = document
 		}
 	}

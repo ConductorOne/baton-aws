@@ -32,7 +32,6 @@ var (
 		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_ROLE},
 		Annotations: v1AnnotationsWithPermissions("role", capabilityPermissions(
 			"iam:ListRoles",
-			"iam:GetRole",
 			"iam:ListAttachedRolePolicies",
 			// Only called when sync-resource-tags is enabled; ListRoles returns no tags.
 			"iam:ListRoleTags",
@@ -168,6 +167,8 @@ var (
 				// Read
 				"identitystore:ListUsers",
 				"sso:ListInstances",
+				// Only called when sync-sso-user-last-login is enabled; the SSO user last-login event feed reads CloudTrail (pkg/connector/events_last_login.go).
+				"cloudtrail:LookupEvents",
 				// Provision
 				"identitystore:CreateUser",
 				"identitystore:DeleteUser",

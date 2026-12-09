@@ -962,9 +962,6 @@
                 "permission": "iam:ListRoles"
               },
               {
-                "permission": "iam:GetRole"
-              },
-              {
                 "permission": "iam:ListAttachedRolePolicies"
               },
               {
@@ -981,9 +978,6 @@
         "permissions": [
           {
             "permission": "iam:ListRoles"
-          },
-          {
-            "permission": "iam:GetRole"
           },
           {
             "permission": "iam:ListAttachedRolePolicies"
@@ -1119,6 +1113,9 @@
                 "permission": "sso:ListInstances"
               },
               {
+                "permission": "cloudtrail:LookupEvents"
+              },
+              {
                 "permission": "identitystore:CreateUser"
               },
               {
@@ -1140,6 +1137,9 @@
           },
           {
             "permission": "sso:ListInstances"
+          },
+          {
+            "permission": "cloudtrail:LookupEvents"
           },
           {
             "permission": "identitystore:CreateUser"
