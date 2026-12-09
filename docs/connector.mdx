@@ -37,9 +37,9 @@ The AWS connector supports [automatic account provisioning and deprovisioning](/
 
 \*\*Sparse ACL resources are opt-in — see [Sparse ACLs: Organizations and permission sets as scoped bindings](#sparse-acls-organizations-and-permission-sets-as-scoped-bindings) below.
 
-\*\*\*\*Requires the optional `IAMPolicyProvisioning` permissions shown in the Identity Center setup policy; add the same statement to the IAM setup policy if you use it. Inline policies support revoke only; permission set inline policies cannot be revoked.
-
 \*\*\*Opt-in — see [Role trust policy principals](#role-trust-policy-principals) below.
+
+\*\*\*\*Requires the optional `IAMPolicyProvisioning` permissions shown in the Identity Center setup policy; add the same statement to the IAM setup policy if you use it. Inline policies support revoke only; permission set inline policies cannot be revoked.
 
 [This connector can sync secrets](/product/admin/inventory) and display them on the **Inventory** page.
 
@@ -199,7 +199,7 @@ Syncing policy documents requires the policy read permissions listed in the IAM 
 The connector reads the trust policy of each IAM role and syncs the principals that can assume the role:
 
 - **Service principals** — AWS services such as `lambda.amazonaws.com`. A service principal gets a grant to the role only when the trust policy allows `sts:AssumeRole`.
-- **Identity providers** — SAML and OIDC providers that the trust policy names. A SAML provider gets a grant only with `sts:AssumeRoleWithSAML`. An OIDC provider, by ARN or by bare name such as `cognito-identity.amazonaws.com`, gets a grant only with `sts:AssumeRoleWithWebIdentity`. Each provider carries its kind (`saml` or `oidc`). With AWS Organizations support enabled, a provider ARN has the account it belongs to as its parent when the connector syncs that account. Every other provider, including a bare name, has no parent.
+- **Identity providers** — SAML and OIDC providers that the trust policy names. A SAML provider gets a grant only with `sts:AssumeRoleWithSAML`. An OIDC provider, by ARN or by bare name such as `cognito-identity.amazonaws.com`, gets a grant only with `sts:AssumeRoleWithWebIdentity`. Each provider carries its kind (`saml` or `oidc`). With AWS Organizations support enabled, a provider ARN has its account as its parent when the connector reads the roles of that account. Every other provider, including a bare name, has no parent.
 - **Account principals** — an AWS account that the trust policy names as `arn:aws:iam::<account>:root` or as a bare 12-digit account ID. The two forms of one account give one account principal, with the ID `arn:<partition>:iam::<account>:root`. A bare ID takes the partition of the role. An account principal gets a grant only when the trust policy allows `sts:AssumeRole`. The connector creates an account principal only for an account that a trust policy names, not one for each synced account. When the connector syncs the account, the account principal is a child of the account and its name is `<account name> (root)`. An account that the connector does not sync (an external account) has no parent and the name `<account name> (external)`, or `<account ID> (external)` when no name is known. Role and user ARNs are not changed by this type.
 
 In ConductorOne, account principals appear as service (system) accounts. They show in the orphaned accounts list, because no identity owns them.

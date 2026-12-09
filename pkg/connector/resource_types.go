@@ -125,7 +125,7 @@ var (
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
 			&v2.OptInRequired{},
-			capabilityPermissions("iam:ListRoles"),
+			capabilityPermissions("iam:ListRoles", "sts:GetCallerIdentity", "organizations:ListAccounts", "sts:AssumeRole"),
 		),
 	}
 	// resourceTypeIdentityProvider is a SAML or OIDC identity provider that a role
@@ -137,7 +137,7 @@ var (
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
 			&v2.OptInRequired{},
-			capabilityPermissions("iam:ListRoles"),
+			capabilityPermissions("iam:ListRoles", "sts:GetCallerIdentity", "organizations:ListAccounts", "sts:AssumeRole"),
 		),
 	}
 	// resourceTypeAccountPrincipal is the root of an AWS account (arn:...:root, or a
@@ -152,7 +152,7 @@ var (
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
 			&v2.OptInRequired{},
-			capabilityPermissions("iam:ListRoles"),
+			capabilityPermissions("iam:ListRoles", "sts:GetCallerIdentity", "organizations:ListAccounts", "sts:AssumeRole"),
 		),
 	}
 	resourceTypeAccountIam = &v2.ResourceType{
