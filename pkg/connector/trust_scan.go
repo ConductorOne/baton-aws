@@ -13,7 +13,6 @@ import (
 	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
-	"github.com/conductorone/baton-sdk/pkg/session"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
@@ -144,7 +143,8 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 // reads, one account page at a time: the caller account, and, when cross-account
 // IAM is on, every account of ListAccounts that the connector can assume into.
 //
-// The plan, the skip decisions and the page results live in the session store,
+// The plan, the page results and the account assume decisions (shared with the
+// account sync, see account_assume.go) live in the session store,
 // so any process that serves a page of the sync sees the same state. The store
 // is cleared at the end of the sync. A ListRoles failure fails the page. A trust
 // policy that cannot be parsed also fails the page, so the sync fails and C1
@@ -164,7 +164,6 @@ type trustScanSource struct {
 
 const (
 	trustScanPlanKey       = "trust_scan:plan"
-	trustScanSkipKeyPrefix = "trust_scan:skip:"
 	trustScanPageKeyPrefix = "trust_scan:page:"
 )
 
@@ -339,106 +338,79 @@ func assumeSkipsAccount(ctx context.Context, err error) bool {
 	return errors.As(err, &apiErr)
 }
 
-// client returns the IAM client of an account, or nil when the account is skipped
-// (see assumeSkipsAccount). A skip is stored for the sync, so every page and every
-// process gives the same answer. A temporary error is not stored. A network error
-// is returned as Unavailable, so the SDK retries the page.
+// client returns the IAM client of an account, or nil when the account is skipped.
+// The account sync and the scan share one assume decision per account, so the
+// stored decision is read first. A stored skip skips the account. With no
+// stored decision the scan assumes and stores the result (see loadClient).
 func (s *trustScanSource) client(ctx context.Context, ss sessions.SessionStore, plan *trustScanPlan, accountID string) (iam.ListRolesAPIClient, error) {
 	if accountID == plan.OwnID {
 		return s.ownIAM, nil
 	}
-	skipped, err := trustScanIsSkipped(ctx, ss, accountID)
+	decision, err := readAccountAssume(ctx, ss, accountID)
 	if err != nil {
 		return nil, err
 	}
-	if skipped {
+	if decision == assumeSkip {
 		return nil, nil
 	}
-	return s.loadClient(ctx, ss, accountID)
+	return s.loadClient(ctx, ss, accountID, decision)
 }
 
-// loadClient assumes into an account that has no stored skip decision. It
-// returns a nil client when the account is skipped, and stores the skip.
-func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionStore, accountID string) (iam.ListRolesAPIClient, error) {
+// loadClient assumes into an account. stored is the stored decision: assumeOK or
+// empty. Success stores an ok decision. With no stored decision, a permanent AWS
+// error stores a skip and returns a nil client. Any other error fails the page,
+// and nothing is stored, so the SDK retries it: a network error is returned as
+// Unavailable. When the decision is already ok, the scan never skips the account
+// and never changes the decision, because the account sync emitted its roles.
+func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionStore, accountID, stored string) (iam.ListRolesAPIClient, error) {
 	client, err := s.iamForAccount(ctx, accountID)
-	if err != nil {
-		if assumeSkipsAccount(ctx, err) {
-			ctxzap.Extract(ctx).Debug("baton-aws: skipping account in trust scan",
-				zap.String("accountId", accountID), zap.Error(err))
-			if err := trustScanSetSkipped(ctx, ss, accountID); err != nil {
-				return nil, err
-			}
+	if err == nil {
+		if stored == assumeOK {
+			return client, nil
+		}
+		decision, err := storeAccountAssume(ctx, ss, accountID, assumeOK)
+		if err != nil {
+			return nil, err
+		}
+		if decision == assumeSkip {
 			return nil, nil
 		}
-		wrapped := wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
-		// A transport error has no AWS error code, so wrapAWSError leaves it as
-		// Unknown. Report it as Unavailable so the SDK retries the page.
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-			status.Code(wrapped) == codes.Unknown {
-			return nil, status.Error(codes.Unavailable, wrapped.Error())
-		}
-		return nil, wrapped
+		return client, nil
 	}
-	return client, nil
+	if stored == "" && assumeSkipsAccount(ctx, err) {
+		ctxzap.Extract(ctx).Debug("baton-aws: skipping account in trust scan",
+			zap.String("accountId", accountID), zap.Error(err))
+		decision, err := storeAccountAssume(ctx, ss, accountID, assumeSkip)
+		if err != nil {
+			return nil, err
+		}
+		if decision == assumeSkip {
+			return nil, nil
+		}
+		// Another caller stored an ok decision first. The scan cannot read the
+		// account now, so the page fails and is retried.
+		return nil, fmt.Errorf("baton-aws: account %s was synced but the trust scan cannot assume into it: %w", accountID, err)
+	}
+	wrapped := wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
+	// A transport error has no AWS error code, so wrapAWSError leaves it as
+	// Unknown. Report it as Unavailable so the SDK retries the page.
+	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		status.Code(wrapped) == codes.Unknown {
+		return nil, status.Error(codes.Unavailable, wrapped.Error())
+	}
+	return nil, wrapped
 }
 
 // errTrustScanNoStore is returned when the trust scan has no session store. The
-// plan, the skip decisions and the page results live in the store, so the scan
+// plan, the assume decisions and the page results live in the store, so the scan
 // cannot run without it.
 var errTrustScanNoStore = errors.New("baton-aws: trust scan requires a session store")
 
-func trustScanIsSkipped(ctx context.Context, ss sessions.SessionStore, accountID string) (bool, error) {
-	if ss == nil {
-		return false, errTrustScanNoStore
-	}
-	skipped, found, err := session.GetJSON[bool](ctx, ss, trustScanSkipKeyPrefix+accountID)
-	if err != nil {
-		return false, fmt.Errorf("baton-aws: reading the trust scan skip of account %s failed: %w", accountID, err)
-	}
-	return found && skipped, nil
-}
-
-// trustScanSkipped reads the stored skip decisions of the accounts with one
-// store read. The result holds the accounts that are skipped.
-func trustScanSkipped(ctx context.Context, ss sessions.SessionStore, accountIDs []string) (map[string]bool, error) {
-	if ss == nil {
-		return nil, errTrustScanNoStore
-	}
-	rv := map[string]bool{}
-	if len(accountIDs) == 0 {
-		return rv, nil
-	}
-	keys := make([]string, 0, len(accountIDs))
-	for _, id := range accountIDs {
-		keys = append(keys, trustScanSkipKeyPrefix+id)
-	}
-	stored, err := session.GetManyJSON[bool](ctx, ss, keys)
-	if err != nil {
-		return nil, fmt.Errorf("baton-aws: reading the trust scan skips failed: %w", err)
-	}
-	for _, id := range accountIDs {
-		if stored[trustScanSkipKeyPrefix+id] {
-			rv[id] = true
-		}
-	}
-	return rv, nil
-}
-
-func trustScanSetSkipped(ctx context.Context, ss sessions.SessionStore, accountID string) error {
-	if ss == nil {
-		return errTrustScanNoStore
-	}
-	if err := session.SetJSON(ctx, ss, trustScanSkipKeyPrefix+accountID, true); err != nil {
-		return fmt.Errorf("baton-aws: storing the trust scan skip of account %s failed: %w", accountID, err)
-	}
-	return nil
-}
-
 // read says whether the scan reads the roles of the account: the caller account,
 // or another account of the plan that the connector can assume into. A temporary
-// assume error is returned, so the page fails. skipped holds the stored skip
-// decisions that scanPage read for the page.
-func (s *trustScanSource) read(ctx context.Context, ss sessions.SessionStore, plan *trustScanPlan, accountID string, skipped map[string]bool) (bool, error) {
+// assume error is returned, so the page fails. decisions holds the stored
+// assume decisions that scanPage read for the page.
+func (s *trustScanSource) read(ctx context.Context, ss sessions.SessionStore, plan *trustScanPlan, accountID string, decisions map[string]string) (bool, error) {
 	if accountID == "" {
 		return false, nil
 	}
@@ -449,10 +421,13 @@ func (s *trustScanSource) read(ctx context.Context, ss sessions.SessionStore, pl
 	if i >= len(plan.Others) || plan.Others[i] != accountID {
 		return false, nil
 	}
-	if skipped[accountID] {
+	switch decisions[accountID] {
+	case assumeSkip:
 		return false, nil
+	case assumeOK:
+		return true, nil
 	}
-	client, err := s.loadClient(ctx, ss, accountID)
+	client, err := s.loadClient(ctx, ss, accountID, "")
 	if err != nil {
 		return false, err
 	}
@@ -643,7 +618,7 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 		}
 	}
 
-	// Read the stored skip decisions of the accounts that the page needs with one
+	// Read the stored assume decisions of the accounts that the page needs with one
 	// store read: the provider and principal accounts of the plan other than the
 	// caller account.
 	var checkIDs []string
@@ -661,7 +636,7 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 	for _, p := range acc.accountPrincipals {
 		queue(p.accountID)
 	}
-	skipped, err := trustScanSkipped(ctx, ss, checkIDs)
+	decisions, err := readAccountAssumes(ctx, ss, checkIDs)
 	if err != nil {
 		return scanResult{}, "", err
 	}
@@ -688,7 +663,7 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 		}
 		if !decided[accountID] {
 			decided[accountID] = true
-			read, err := s.read(ctx, ss, plan, accountID, skipped)
+			read, err := s.read(ctx, ss, plan, accountID, decisions)
 			if err != nil {
 				return err
 			}

@@ -11,6 +11,7 @@ import (
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
+	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -67,7 +68,7 @@ func (o *accountIAMResourceType) List(ctx context.Context, _ *v2.ResourceId, opt
 	rv := make([]*v2.Resource, 0)
 	pageNames := make(map[string]string, len(resp.Accounts))
 	for _, account := range resp.Accounts {
-		childForIam, err := o.parseAssumeRole(ctx, identity, account)
+		childForIam, err := o.parseAssumeRole(ctx, opts.Session, identity, account)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -128,16 +129,43 @@ func (o *accountIAMResourceType) Grants(ctx context.Context, resource *v2.Resour
 
 func (o *accountIAMResourceType) parseAssumeRole(
 	ctx context.Context,
+	ss sessions.SessionStore,
 	identity *sts.GetCallerIdentityOutput,
 	account types.Account,
 ) ([]proto.Message, error) {
 	l := ctxzap.Extract(ctx)
 
 	if awsSdk.ToString(identity.Account) != awsSdk.ToString(account.Id) {
-		_, err := o.awsClientFactory.GetIAMClient(ctx, awsSdk.ToString(account.Id))
+		accountID := awsSdk.ToString(account.Id)
+		// The trust scan shares this decision: it reads the stored answer, so the
+		// roles synced here and the principals the scan reads come from the same
+		// accounts. With a nil store the decision is made and not stored.
+		decision, err := readAccountAssume(ctx, ss, accountID)
 		if err != nil {
-			l.Info("Skipping account in Organizations", zap.String("accountId", awsSdk.ToString(account.Id)), zap.Error(err))
+			return nil, err
+		}
+		if decision == assumeSkip {
+			l.Info("Skipping account in Organizations", zap.String("accountId", accountID),
+				zap.String("reason", "the assume decision of this sync is skip"))
 			return nil, nil
+		}
+		if decision == "" {
+			_, assumeErr := o.awsClientFactory.GetIAMClient(ctx, accountID)
+			next := assumeOK
+			if assumeErr != nil {
+				next = assumeSkip
+			}
+			// If another caller stored a different decision first, it holds.
+			decision, err = storeAccountAssume(ctx, ss, accountID, next)
+			if err != nil {
+				return nil, err
+			}
+			if assumeErr != nil {
+				l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
+			}
+			if decision == assumeSkip {
+				return nil, nil
+			}
 		}
 
 		childResourceTypes := []proto.Message{
