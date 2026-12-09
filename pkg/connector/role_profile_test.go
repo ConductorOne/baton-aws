@@ -79,12 +79,13 @@ func TestRoleProfileOmitsMissingTrustPolicy(t *testing.T) {
 	require.NotContains(t, profile, roleTrustPolicyProfileField)
 }
 
-// A trust policy that will not URL-decode must drop the field rather than fail the sync.
-func TestRoleProfileOmitsUndecodableTrustPolicy(t *testing.T) {
+// A trust policy that will not URL-decode is kept as it is. List does not fail,
+// and role Grants returns the decode error, so the trust grants are not dropped silently.
+func TestRoleProfileKeepsUndecodableTrustPolicy(t *testing.T) {
 	profile := roleProfile(context.Background(), iamTypes.Role{
 		RoleName:                 awsSdk.String("C1Vending"),
 		AssumeRolePolicyDocument: awsSdk.String("%zz"),
 	})
 
-	require.NotContains(t, profile, roleTrustPolicyProfileField)
+	require.Equal(t, "%zz", profile[roleTrustPolicyProfileField])
 }
