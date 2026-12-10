@@ -27,11 +27,12 @@ type accountIAMResourceType struct {
 	aws              *AWS
 	syncSecrets      bool
 
-	// pagesWithSkips and pagesNoneAccepted count the pages in the current sync that
-	// skipped at least one account, to sample the per-page skip warnings (see
-	// logSkippedAccounts). pagesNoneAccepted counts only the pages that carry the
-	// role-misconfiguration hint, so the first of those is logged even after other skip
-	// pages. accountsAssumed counts the member accounts that accepted the role so far in
+	// pagesWithSkips and pagesNoneAccepted sample the per-page skip warnings (see
+	// logSkippedAccounts). Each page that skipped accounts increments exactly one of them:
+	// pagesNoneAccepted when the page gets the role-misconfiguration hint, pagesWithSkips
+	// otherwise. Keeping them apart means the first hint page is logged even after other
+	// skip pages, and each Warn's total_occurrences counts only the pages that got the same
+	// message. accountsAssumed counts the member accounts that accepted the role so far in
 	// the sync: the role name is a single config value, so once any account accepts it the
 	// hint no longer applies. All three are reset on the first page of each sync. This is
 	// best-effort: it assumes one sync per connector instance at a time, and a process that
@@ -157,10 +158,11 @@ func (o *accountIAMResourceType) buildAccountPage(
 	return rv, pageNames, nil
 }
 
-// logSkippedAccounts emits one Warn per page that skipped accounts, naming every skipped
-// account so support can see which accounts lost their IAM sync. It is sampled per sync
-// (1st, 10th and 100th skip page, then every 1000th), because a large organization can
-// produce one such page per 20 accounts on every sync; total_occurrences carries the scale.
+// logSkippedAccounts emits a Warn for a page that skipped accounts, naming the accounts
+// that page skipped so support can see which accounts lost their IAM sync. It is sampled
+// per sync (1st, 10th and 100th skip page, then every 1000th), because a large organization
+// can produce one such page per 20 accounts on every sync, so the accounts on unsampled
+// pages appear only in the per-account Debug lines; total_occurrences carries the scale.
 // A page that refused accounts while no account in the sync has accepted the role yet
 // gets the role-misconfiguration hint instead, sampled on its own counter so it is not
 // lost behind earlier pages with ordinary refusals. Every skip is also logged at Debug, per
@@ -323,8 +325,8 @@ func (o *accountIAMResourceType) parseAssumeRole(
 }
 
 // classifyAssumeRoleSkip maps a skippable AssumeRole refusal to its outcome and logs it at
-// Debug with the account. The default-level signal is the per-page summary written by
-// logSkippedAccounts, which names every skipped account.
+// Debug with the account. The default-level signal is the sampled per-page summary written
+// by logSkippedAccounts, so this Debug line is the only record of every skipped account.
 func classifyAssumeRoleSkip(ctx context.Context, account types.Account, err error) assumeRoleProbeOutcome {
 	code := awsErrorCode(err)
 	ctxzap.Extract(ctx).Debug("baton-aws: skipping IAM sync for account in Organizations",

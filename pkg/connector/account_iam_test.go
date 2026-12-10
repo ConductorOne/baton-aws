@@ -7,16 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/organizations/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	stsTypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
@@ -555,6 +559,19 @@ func TestMemberAccountListThrottledAssumeRoleIsRetryable(t *testing.T) {
 			_, _, err := (&secretResourceType{awsClientFactory: f}).List(ctx, parent, resourceSdk.SyncOpAttrs{})
 			return err
 		},
+		"role.Grants": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&roleResourceType{awsClientFactory: f}).Grants(ctx, member, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"iam_group.Grants": func(ctx context.Context, f *AWSClientFactory) error {
+			_, _, err := (&iamGroupResourceType{awsClientFactory: f}).Grants(ctx, member, resourceSdk.SyncOpAttrs{})
+			return err
+		},
+		"iam_user.Delete": func(ctx context.Context, f *AWSClientFactory) error {
+			userID := &v2.ResourceId{ResourceType: resourceTypeIAMUser.Id, Resource: "arn:aws:iam::" + memberID + ":user/alice"}
+			_, err := (&iamUserResourceType{awsClientFactory: f}).Delete(ctx, userID, parent)
+			return err
+		},
 		// Reaches GetIAMClient through IAMClientForEntityARN, from the entity's ARN.
 		"inline_policy.List": func(ctx context.Context, f *AWSClientFactory) error {
 			roleParent := &v2.ResourceId{ResourceType: resourceTypeRole.Id, Resource: "arn:aws:iam::" + memberID + ":role/app"}
@@ -570,4 +587,62 @@ func TestMemberAccountListThrottledAssumeRoleIsRetryable(t *testing.T) {
 			require.Equal(t, codes.Unavailable, status.Code(err), err.Error())
 		})
 	}
+}
+
+// TestListResetsRoleHintStateEachSync pins that List clears the sync-wide skip state on a
+// sync's first page. A builder serves many syncs, so without the reset an account that
+// accepted the role in an earlier sync would suppress the role-misconfiguration hint in a
+// later sync where every account refuses it.
+func TestListResetsRoleHintStateEachSync(t *testing.T) {
+	const selfID, ok, refused = "111111111111", "222222222222", "333333333333"
+	var pageAccounts atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Amz-Target") == "AWSOrganizationsV20161128.ListAccounts" {
+			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+			_, _ = fmt.Fprintf(w, `{"Accounts":[{"Id":%q,"Name":"acct","Status":"ACTIVE"}]}`, pageAccounts.Load().(string))
+			return
+		}
+		// Every other call is sts:GetCallerIdentity (query protocol).
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = fmt.Fprintf(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">`+
+			`<GetCallerIdentityResult><Arn>arn:aws:iam::%[1]s:user/baton</Arn><UserId>AIDATEST</UserId><Account>%[1]s</Account></GetCallerIdentityResult>`+
+			`<ResponseMetadata><RequestId>00000000-0000-0000-0000-000000000000</RequestId></ResponseMetadata></GetCallerIdentityResponse>`, selfID)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := awsSdk.Config{
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("AKIDTEST", "secret", ""),
+		HTTPClient:   server.Client(),
+		BaseEndpoint: awsSdk.String(server.URL),
+	}
+	builder := &accountIAMResourceType{
+		orgClient:        awsOrgs.NewFromConfig(cfg),
+		awsClientFactory: newTestFactory(t, &perAccountSTSClient{errs: map[string]error{refused: realSTSAccessDenied()}}),
+		aws: &AWS{
+			globalRegion:        "us-east-1",
+			baseConfig:          cfg,
+			_onceCallingConfig:  map[string]*sync.Once{},
+			_callingConfig:      map[string]awsSdk.Config{},
+			_callingConfigError: map[string]error{},
+		},
+	}
+
+	// Sync 1: the only member account accepts the role.
+	pageAccounts.Store(ok)
+	_, _, err := builder.List(context.Background(), nil, resourceSdk.SyncOpAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), builder.accountsAssumed.Load())
+
+	// Sync 2 on the same builder: every member account refuses the role.
+	pageAccounts.Store(refused)
+	ctx, logs := logCapture(t)
+	_, _, err = builder.List(ctx, nil, resourceSdk.SyncOpAttrs{})
+	require.NoError(t, err)
+
+	warns := logs("warn")
+	require.Len(t, warns, 1)
+	require.Contains(t, warns[0]["msg"], "no member account in this sync has accepted the configured cross-account role")
+	require.Equal(t, float64(1), warns[0]["total_occurrences"])
+	require.Equal(t, int64(0), builder.accountsAssumed.Load())
 }
