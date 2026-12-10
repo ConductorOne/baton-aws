@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	"github.com/conductorone/baton-sdk/pkg/session"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
@@ -283,7 +286,7 @@ func TestS3AccountChunking(t *testing.T) {
 
 	// Through the store at the real chunk size, with a store that holds many.
 	ss := newSessionFake()
-	require.NoError(t, writeS3AccountSession(context.Background(), ss, grantsAcct, data))
+	require.NoError(t, writeS3AccountSession(context.Background(), ss, grantsAcct, compactS3Account(data)))
 	got, found, err := readS3AccountSession(context.Background(), ss, grantsAcct)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -415,4 +418,86 @@ func TestLoadManagedPolicyDocumentsBadCachedDocumentIsRefetched(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{a: good, b: good}, got)
 	require.ElementsMatch(t, []string{a, b}, api.fetched)
+}
+
+// paddedAccountDetails builds one account with roles whose policies carry many
+// statements that cannot match a write action, plus one that can.
+func paddedAccountDetails(acct string, roles, pad int) []*iam.GetAccountAuthorizationDetailsOutput {
+	var sts []string
+	for i := 0; i < pad; i++ {
+		switch i % 3 {
+		case 0:
+			sts = append(sts, fmt.Sprintf(`{"Effect":"Allow","Action":["ec2:Describe*","ec2:RunInstances"],"Resource":"arn:aws:ec2:*:%s:instance/i-%d"}`, acct, i))
+		case 1:
+			sts = append(sts, fmt.Sprintf(`{"Effect":"Allow","Action":"iam:Get*","Resource":"arn:aws:iam::%s:user/u%d"}`, acct, i))
+		default:
+			sts = append(sts, fmt.Sprintf(`{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data-%d/*"}`, i))
+		}
+	}
+	padding := strings.Join(sts, ",")
+	var rl []iamTypes.RoleDetail
+	for r := 0; r < roles; r++ {
+		doc := `{"Version":"2012-10-17","Statement":[` + padding + `,{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::data/*"}]}`
+		if r%2 == 1 {
+			doc = `{"Version":"2012-10-17","Statement":[` + padding + `]}`
+		}
+		rl = append(rl, iamTypes.RoleDetail{
+			Arn: awsSdk.String(fmt.Sprintf("arn:aws:iam::%s:role/r%d", acct, r)), RoleName: awsSdk.String(fmt.Sprintf("r%d", r)),
+			RolePolicyList: []iamTypes.PolicyDetail{inlinePolicy("p", doc)},
+		})
+	}
+	return []*iam.GetAccountAuthorizationDetailsOutput{{RoleDetailList: rl}}
+}
+
+func policySize(t *testing.T, data *s3AccountPolicies) (int, int) {
+	t.Helper()
+	var size, statements int
+	for _, p := range data.principals {
+		docs := append([]*awspolicy.Document{p.identity.Boundary}, p.identity.Policies...)
+		for _, d := range docs {
+			if d == nil {
+				continue
+			}
+			b, err := json.Marshal(d)
+			require.NoError(t, err)
+			size += len(b)
+			statements += len(d.Statements)
+		}
+	}
+	return size, statements
+}
+
+func TestS3GrantsLoaderRetainsOnlyFilteredPolicies(t *testing.T) {
+	const roles, pad = 20, 60
+	accts := []string{"111111111111", "222222222222", "333333333333"}
+	apis := map[string]*fakeGrantsIAM{}
+	for _, a := range accts {
+		apis[a] = &fakeGrantsIAM{pages: paddedAccountDetails(a, roles, pad)}
+	}
+	loader := &s3GrantsLoader{iamFor: func(_ context.Context, a string) (s3GrantsIAMAPI, error) { return apis[a], nil }}
+	opts := resourceSdk.SyncOpAttrs{SyncID: "s1"}
+	for _, a := range accts {
+		kept, err := loader.policies(context.Background(), opts, a)
+		require.NoError(t, err)
+		full, err := loadS3AccountPolicies(context.Background(), apis[a], nil, a)
+		require.NoError(t, err)
+
+		keptSize, keptStmts := policySize(t, kept)
+		fullSize, fullStmts := policySize(t, full)
+		t.Logf("account %s: retained %d bytes / %d statements, unfiltered %d bytes / %d statements", a, keptSize, keptStmts, fullSize, fullStmts)
+		require.Equal(t, roles/2, keptStmts, "only the write-relevant statement of each writing role is kept")
+		require.Equal(t, roles*pad+roles/2, fullStmts)
+		require.Less(t, keptSize*10, fullSize)
+
+		pol, err := awspolicy.ParseDocument(`{"Statement":[]}`)
+		require.NoError(t, err)
+		for _, bucket := range []string{"data", "other"} {
+			b := awspolicy.Bucket{Partition: "aws", Name: bucket, AccountID: a, Policy: pol}
+			got := writableSet(kept, b)
+			require.Equal(t, writableSet(full, b), got, bucket)
+			if bucket == "data" {
+				require.Len(t, got, roles/2)
+			}
+		}
+	}
 }

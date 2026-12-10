@@ -282,11 +282,11 @@ func (l *s3GrantsLoader) loadSession(ctx context.Context, ss sessions.SessionSto
 // storeSession shares a freshly built account with the other invocations of the
 // sync. Chunks go first and the manifest last, so a reader never sees a manifest
 // without its chunks.
-func (l *s3GrantsLoader) storeSession(ctx context.Context, ss sessions.SessionStore, accountID string, data *s3AccountPolicies) error {
+func (l *s3GrantsLoader) storeSession(ctx context.Context, ss sessions.SessionStore, accountID string, compact []s3CompactPrincipal) error {
 	if ss == nil {
 		return nil
 	}
-	err := writeS3AccountSession(ctx, ss, accountID, data)
+	err := writeS3AccountSession(ctx, ss, accountID, compact)
 	if s3SessionDisabled(err) {
 		l.logSessionDisabled(ctx)
 		return nil
@@ -363,12 +363,20 @@ func (l *s3GrantsLoader) policies(ctx context.Context, opts resourceSdk.SyncOpAt
 	if err != nil {
 		return nil, err
 	}
-	data, err := loadS3AccountPolicies(ctx, api, opts.Session, accountID)
+	full, err := loadS3AccountPolicies(ctx, api, opts.Session, accountID)
 	if err != nil {
 		return nil, err
 	}
-	if err := l.storeSession(ctx, opts.Session, accountID, data); err != nil {
+	// Keep only the compact form, in memory and in the store: the full policy
+	// documents of a large account are not needed once the statements that can
+	// match a write action are extracted, and results are identical.
+	compact := compactS3Account(full)
+	if err := l.storeSession(ctx, opts.Session, accountID, compact); err != nil {
 		return nil, err
+	}
+	data, err := expandS3Account(compact)
+	if err != nil {
+		return nil, fmt.Errorf("baton-aws: rebuilding s3 grants policies for account %s: %w", accountID, err)
 	}
 	e.data = data
 	return data, nil

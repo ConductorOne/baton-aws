@@ -258,8 +258,8 @@ func readS3AccountSession(ctx context.Context, ss sessions.SessionStore, account
 }
 
 // writeS3AccountSession stores the chunks, then the manifest that names them.
-func writeS3AccountSession(ctx context.Context, ss sessions.SessionStore, accountID string, data *s3AccountPolicies) error {
-	chunks, err := chunkS3Account(compactS3Account(data), s3AccountChunkTargetBytes)
+func writeS3AccountSession(ctx context.Context, ss sessions.SessionStore, accountID string, compact []s3CompactPrincipal) error {
+	chunks, err := chunkS3Account(compact, s3AccountChunkTargetBytes)
 	if err != nil {
 		return err
 	}

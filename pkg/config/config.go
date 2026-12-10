@@ -156,8 +156,8 @@ var (
 		"sync-s3-bucket-grants",
 		field.WithDisplayName("Sync S3 Bucket Grants"),
 		field.WithDescription(
-			"Grant IAM users, roles and groups the read-only write entitlement of each S3 bucket when their attached IAM policy text "+
-				"or the bucket policy allows s3:PutObject or s3:DeleteObject on objects in it. This is policy text, not effective access. "+
+			"Grant IAM users, roles and groups the read-only write entitlement of each S3 bucket when their IAM policies (attached, inline, and inherited from groups) "+
+				"allow s3:PutObject or s3:DeleteObject on objects in it, or when a bucket policy that names the user or role by exact ARN allows it. This is policy text, not effective access. "+
 				"Applies only when the S3 Bucket resource type is synced. Requires iam:GetAccountAuthorizationDetails, iam:GetPolicy and iam:GetPolicyVersion in every synced account.",
 		),
 		field.WithDefaultValue(false),
