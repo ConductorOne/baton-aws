@@ -151,22 +151,33 @@ func (o *accountIAMResourceType) parseAssumeRole(
 		}
 		if decision == "" {
 			_, assumeErr := o.awsClientFactory.GetIAMClient(ctx, accountID)
-			next := assumeOK
-			if assumeErr != nil {
-				next = assumeSkip
-			}
-			// If another caller stored a different decision first, it holds.
-			decision, err = storeAccountAssume(ctx, ss, accountID, next)
-			if err != nil {
-				return nil, err
-			}
-			if decision == assumeSkip {
-				if assumeErr != nil {
-					l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
-				} else {
+			switch {
+			case assumeErr == nil:
+				// If another caller stored skip first, it holds.
+				decision, err = storeAccountAssume(ctx, ss, accountID, assumeOK)
+				if err != nil {
+					return nil, err
+				}
+				if decision == assumeSkip {
 					l.Info("Skipping account in Organizations", zap.String("accountId", accountID),
 						zap.String("reason", "the assume decision of this sync is skip"))
+					return nil, nil
 				}
+			case ctx.Err() == nil && assumeErrorIsPermanentSkip(assumeErr):
+				// An account is skipped for the sync only on AccessDenied or
+				// RegionDisabledException. The decision is stored.
+				decision, err = storeAccountAssume(ctx, ss, accountID, assumeSkip)
+				if err != nil {
+					return nil, err
+				}
+				if decision == assumeSkip {
+					l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
+					return nil, nil
+				}
+			default:
+				// Any other error skips the account for this listing only. Nothing is
+				// stored, so the trust scan assumes again and retries.
+				l.Info("Skipping account in Organizations", zap.String("accountId", accountID), zap.Error(assumeErr))
 				return nil, nil
 			}
 		}
