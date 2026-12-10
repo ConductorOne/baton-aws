@@ -368,9 +368,9 @@ func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionSto
 		if stored == assumeOK {
 			return client, nil
 		}
-		decision, err := storeAccountAssume(ctx, ss, accountID, assumeOK)
-		if err != nil {
-			return nil, err
+		decision, storeErr := storeAccountAssume(ctx, ss, accountID, assumeOK)
+		if storeErr != nil {
+			return nil, fmt.Errorf("baton-aws: failed to store the assume decision of account %s: %w", accountID, storeErr)
 		}
 		if decision == assumeSkip {
 			return nil, nil
@@ -380,16 +380,18 @@ func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionSto
 	if stored == "" && assumeSkipsAccount(ctx, err) {
 		ctxzap.Extract(ctx).Debug("baton-aws: skipping account in trust scan",
 			zap.String("accountId", accountID), zap.Error(err))
-		decision, err := storeAccountAssume(ctx, ss, accountID, assumeSkip)
-		if err != nil {
-			return nil, err
+		decision, storeErr := storeAccountAssume(ctx, ss, accountID, assumeSkip)
+		if storeErr != nil {
+			return nil, fmt.Errorf("baton-aws: failed to store the assume decision of account %s: %w", accountID, storeErr)
 		}
 		if decision == assumeSkip {
 			return nil, nil
 		}
 		// Another caller stored an ok decision first. The scan cannot read the
-		// account now, so the page fails and is retried.
-		return nil, fmt.Errorf("baton-aws: account %s was synced but the trust scan cannot assume into it: %w", accountID, err)
+		// account now, so the page fails with Unavailable and the SDK retries it.
+		// The message keeps the real assume error.
+		return nil, status.Error(codes.Unavailable, fmt.Sprintf(
+			"baton-aws: account %s was synced but the trust scan cannot assume into it: %v", accountID, err))
 	}
 	wrapped := wrapAWSError(fmt.Errorf("baton-aws: failed to get IAM client of account %s for trust scan: %w", accountID, err))
 	// A transport error has no AWS error code, so wrapAWSError leaves it as
