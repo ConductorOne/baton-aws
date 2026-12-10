@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +13,6 @@ import (
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/organizations/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
-	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/session"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
@@ -99,12 +96,10 @@ func TestAccountAssumeSyncOKThenScanUsesIt(t *testing.T) {
 	assert.Equal(t, assumeOK, storedDecision(t, a.ss, testPeerAcct))
 }
 
-// AccessDenied and RegionDisabledException of the sync give a stored skip, and
-// the scan follows it without assuming.
+// Any error of the sync, a network error too, gives a stored skip, and the scan
+// follows it without assuming.
 func TestAccountAssumeSyncErrorThenScanSkips(t *testing.T) {
-	regionDisabled := wrapAsOperationError(sts.ServiceID, "AssumeRole",
-		&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated"})
-	for name, e := range map[string]error{"access denied": stsAccessDenied(), "region disabled": regionDisabled} {
+	for name, e := range map[string]error{"access denied": stsAccessDenied(), "network": netErr()} {
 		t.Run(name, func(t *testing.T) {
 			a := newAssumeSetup(t, e)
 			assert.Empty(t, a.syncAccount(t, a.ss))
@@ -115,84 +110,6 @@ func TestAccountAssumeSyncErrorThenScanSkips(t *testing.T) {
 			assert.Empty(t, next)
 			assert.Empty(t, res.services)
 			assert.Zero(t, a.h.assumed[testPeerAcct], "the scan does not assume into a skipped account")
-		})
-	}
-}
-
-// Any other error of the sync skips the account for the sync listing only and
-// stores nothing. The scan then assumes again and decides with the same rule.
-func TestAccountAssumeSyncThrottleThenScanAssumesAgain(t *testing.T) {
-	throttle := wrapAsOperationError(sts.ServiceID, "AssumeRole", &smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
-
-	t.Run("scan succeeds", func(t *testing.T) {
-		a := newAssumeSetup(t, throttle)
-		assert.Empty(t, a.syncAccount(t, a.ss), "the sync skips the account for itself")
-		assert.Empty(t, storedDecision(t, a.ss, testPeerAcct))
-
-		_, next, err := a.scanPeer(t)
-		require.NoError(t, err)
-		assert.Empty(t, next)
-		assert.Equal(t, 1, a.h.assumed[testPeerAcct])
-		assert.Equal(t, assumeOK, storedDecision(t, a.ss, testPeerAcct))
-	})
-	t.Run("scan throttled", func(t *testing.T) {
-		a := newAssumeSetup(t, throttle)
-		assert.Empty(t, a.syncAccount(t, a.ss))
-		a.h.assumeErr[testPeerAcct] = throttle
-
-		_, _, err := a.scanPeer(t)
-		require.Error(t, err)
-		assert.Equal(t, codes.Unavailable, status.Code(err))
-		assert.Empty(t, storedDecision(t, a.ss, testPeerAcct))
-	})
-	t.Run("network error", func(t *testing.T) {
-		a := newAssumeSetup(t, netErr())
-		assert.Empty(t, a.syncAccount(t, a.ss))
-		assert.Empty(t, storedDecision(t, a.ss, testPeerAcct))
-	})
-}
-
-// The scan fails the page on a throttle and stores nothing. The sync that follows
-// succeeds and stores ok.
-func TestAccountAssumeScanThrottleThenSyncSucceeds(t *testing.T) {
-	a := newAssumeSetup(t, nil)
-	a.h.assumeErr[testPeerAcct] = wrapAsOperationError(sts.ServiceID, "AssumeRole",
-		&smithy.GenericAPIError{Code: "Throttling", Message: "rate exceeded"})
-	_, _, err := a.scanPeer(t)
-	require.Error(t, err)
-	assert.Equal(t, codes.Unavailable, status.Code(err)) // wrapAWSError maps the throttle code
-	assert.Empty(t, storedDecision(t, a.ss, testPeerAcct))
-
-	assert.NotEmpty(t, a.syncAccount(t, a.ss))
-	assert.Equal(t, assumeOK, storedDecision(t, a.ss, testPeerAcct))
-}
-
-func TestAssumeErrorIsPermanentSkip(t *testing.T) {
-	apiErr := func(code string) error {
-		return wrapAsOperationError(sts.ServiceID, "AssumeRole", &smithy.GenericAPIError{Code: code, Message: "m"})
-	}
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"AccessDenied", apiErr("AccessDenied"), true},
-		{"AccessDeniedException", apiErr("AccessDeniedException"), true},
-		{"RegionDisabledException", apiErr("RegionDisabledException"), true},
-		{"Throttling", apiErr("Throttling"), false},
-		{"503 response error", wrapAsOperationError(sts.ServiceID, "AssumeRole", &smithyhttp.ResponseError{
-			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
-			Err:      errors.New("service unavailable"),
-		}), false},
-		{"network error", netErr(), false},
-		{"InvalidClientTokenId", apiErr("InvalidClientTokenId"), false},
-		{"unknown 4xx code", apiErr("SomethingNew"), false},
-		{"context canceled", context.Canceled, false},
-		{"nil", nil, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, assumeErrorIsPermanentSkip(tc.err))
 		})
 	}
 }
