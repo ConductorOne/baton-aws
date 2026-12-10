@@ -167,7 +167,7 @@ func extractRequestID(md *middleware.Metadata) proto.Message {
 //
 // The other fields pair the principal kind with the action that kind needs, so
 // a grant is never made for a principal that cannot use it. The grant path uses
-// assumeRoleAWS. The Service and Federated fields are ready for a later PR.
+// assumeRoleAWS, assumeRoleService, samlFederated and webIdentityFederated.
 type trustPrincipals struct {
 	aws       []string
 	service   []string

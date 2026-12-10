@@ -263,7 +263,7 @@ func TestGrantsForTrust_Golden(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tp, err := extractTrustPrincipalsByKind(tt.doc)
 			require.NoError(t, err)
-			grants, skips := grantsForTrust(role, tp)
+			grants, skips := grantsForTrust(role, tp, trustGrantScope{})
 			assert.Equal(t, tt.wantIDs, principalIDs(grants))
 			assert.Equal(t, tt.wantSkips, skips)
 
@@ -362,7 +362,7 @@ func TestRoleAssignmentGrantableTo(t *testing.T) {
 	for _, rt := range roleAssignmentGrantableTo {
 		ids = append(ids, rt.Id)
 	}
-	assert.Equal(t, []string{resourceTypeIAMUser.Id, resourceTypeRole.Id, resourceTypeIAMGroup.Id, resourceTypeSSOUser.Id}, ids)
+	assert.Equal(t, []string{resourceTypeIAMUser.Id, resourceTypeRole.Id, resourceTypeIAMGroup.Id, resourceTypeSSOUser.Id, resourceTypeServicePrincipal.Id, resourceTypeIdentityProvider.Id}, ids)
 }
 
 func ctxWithLogger(l *zap.Logger) context.Context {
@@ -453,7 +453,7 @@ func TestGrantsForTrust_FailingPrincipalKeepsOthers(t *testing.T) {
 		}
 		return resourceSdk.NewResourceID(rt, id)
 	}
-	grants, skips := grantsForTrustWith(role, tp, newID)
+	grants, skips := grantsForTrustWith(role, tp, trustGrantScope{}, newID)
 	assert.Equal(t, []string{"iam_user=" + good2, "role=" + good}, principalIDs(grants))
 	assert.Equal(t, skipCounts{Unsupported: 1}, skips)
 }
@@ -463,7 +463,7 @@ func TestGrantsForTrust_RolePrincipalInAnotherAccountGivesGrant(t *testing.T) {
 	elsewhere := "arn:aws:iam::" + testOtherAcct + ":role/vendor"
 	tp := trustPrincipals{assumeRoleAWS: []string{elsewhere}}
 
-	grants, skips := grantsForTrust(role, tp)
+	grants, skips := grantsForTrust(role, tp, trustGrantScope{})
 	assert.Equal(t, []string{"role=" + elsewhere}, principalIDs(grants))
 	assert.Equal(t, skipCounts{}, skips)
 	require.Len(t, grants, 1)

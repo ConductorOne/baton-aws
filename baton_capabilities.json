@@ -593,6 +593,60 @@
     },
     {
       "resourceType": {
+        "id": "identity_provider",
+        "displayName": "Identity Provider",
+        "traits": [
+          "TRAIT_APP"
+        ],
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
+          }
+        ]
+      },
+      "optInRequired": true
+    },
+    {
+      "resourceType": {
         "id": "inline_policy",
         "displayName": "Inline Policy",
         "traits": [
@@ -951,6 +1005,60 @@
           }
         ]
       }
+    },
+    {
+      "resourceType": {
+        "id": "service_principal",
+        "displayName": "Service Principal",
+        "traits": [
+          "TRAIT_APP"
+        ],
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
+          }
+        ]
+      },
+      "optInRequired": true
     },
     {
       "resourceType": {

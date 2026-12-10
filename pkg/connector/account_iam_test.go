@@ -51,7 +51,7 @@ func TestAccountIAMSecretChildFollowsRegistration(t *testing.T) {
 			require.NotNil(t, accountBuilder)
 			require.Equal(t, tc.syncSecrets, secretRegistered)
 
-			children, err := accountBuilder.parseAssumeRole(context.Background(), identity, account)
+			children, err := accountBuilder.parseAssumeRole(context.Background(), nil, identity, account)
 			require.NoError(t, err)
 
 			iamUserDeclared, secretDeclared := false, false
