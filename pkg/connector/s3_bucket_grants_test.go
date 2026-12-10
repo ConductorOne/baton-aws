@@ -18,6 +18,8 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,6 +44,8 @@ type fakeGrantsIAM struct {
 	err     error
 	managed map[string]string
 	fetched []string
+	// policyErr, when set, is returned by GetPolicy.
+	policyErr error
 }
 
 func (f *fakeGrantsIAM) GetAccountAuthorizationDetails(_ context.Context, in *iam.GetAccountAuthorizationDetailsInput, _ ...func(*iam.Options)) (*iam.GetAccountAuthorizationDetailsOutput, error) {
@@ -62,6 +66,9 @@ func (f *fakeGrantsIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ .
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fetched = append(f.fetched, awsSdk.ToString(in.PolicyArn))
+	if f.policyErr != nil {
+		return nil, f.policyErr
+	}
 	return &iam.GetPolicyOutput{Policy: &iamTypes.Policy{DefaultVersionId: awsSdk.String("v1")}}, nil
 }
 
@@ -396,6 +403,17 @@ func TestS3BucketGrantsPaging(t *testing.T) {
 	for _, p := range principals {
 		require.Equal(t, 1, seen[p.GetResource()])
 	}
+}
+
+func TestS3BucketGrantsPolicyNoSuchEntityFailsSync(t *testing.T) {
+	api := fixtureIAM()
+	api.policyErr = &iamTypes.NoSuchEntityException{Message: awsSdk.String("policy not found")}
+	o := newGrantsSyncer(api)
+	_, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
+	require.Error(t, err)
+	require.NotEqual(t, codes.NotFound, status.Code(err))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "baton-aws: policy arn:aws:iam::aws:policy/AmazonS3FullAccess attached to a principal could not be read")
 }
 
 func TestS3BucketGrantsMissingGroupFails(t *testing.T) {

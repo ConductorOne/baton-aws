@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,6 +21,8 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -188,6 +191,10 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 				grantOpts = append(grantOpts, grantSdk.WithAnnotation(expansion))
 			}
 		}
+		// Emitted for every matching principal whatever types this run syncs: the
+		// syncer drops, at ingest, a grant whose principal type is not scheduled
+		// (baton-sdk v0.47.1 pkg/sync/ingest_filter.go:331-337), so a run that
+		// leaves out iam_user, role or group simply carries no grants for it.
 		grants = append(grants, grantSdk.NewGrant(target, s3WriteEntitlement, principalID, grantOpts...))
 	}
 	return grants, &resourceSdk.SyncOpResults{NextPageToken: nextToken}, nil
@@ -370,11 +377,24 @@ func loadS3AccountPolicies(ctx context.Context, api s3GrantsIAMAPI, ss sessions.
 	return buildS3AccountPolicies(accountID, details, fetch)
 }
 
+// wrapManagedPolicyReadError wraps an error from reading a managed policy that is
+// attached to a principal. IAM's NoSuchEntity would otherwise become codes.NotFound,
+// which the syncer treats as a non-fatal warning, silently dropping every bucket
+// grant that policy contributes. A policy attached to a principal must exist, so
+// it fails the sync instead.
+func wrapManagedPolicyReadError(policyARN string, err error) error {
+	var noSuchEntity *iamTypes.NoSuchEntityException
+	if errors.As(err, &noSuchEntity) {
+		return status.Error(codes.FailedPrecondition, fmt.Sprintf("baton-aws: policy %s attached to a principal could not be read: %v", policyARN, err))
+	}
+	return wrapAWSError(err)
+}
+
 // fetchManagedPolicyDocument reads the default version of an AWS-managed policy.
 func fetchManagedPolicyDocument(ctx context.Context, api s3GrantsIAMAPI, policyARN string) (string, error) {
 	pol, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: awsSdk.String(policyARN)})
 	if err != nil {
-		return "", wrapAWSError(fmt.Errorf("baton-aws: iam.GetPolicy failed for %s: %w", policyARN, err))
+		return "", wrapManagedPolicyReadError(policyARN, fmt.Errorf("baton-aws: iam.GetPolicy failed for %s: %w", policyARN, err))
 	}
 	if pol.Policy == nil {
 		return "", fmt.Errorf("baton-aws: iam.GetPolicy returned no policy for %s", policyARN)
@@ -384,7 +404,7 @@ func fetchManagedPolicyDocument(ctx context.Context, api s3GrantsIAMAPI, policyA
 		VersionId: pol.Policy.DefaultVersionId,
 	})
 	if err != nil {
-		return "", wrapAWSError(fmt.Errorf("baton-aws: iam.GetPolicyVersion failed for %s: %w", policyARN, err))
+		return "", wrapManagedPolicyReadError(policyARN, fmt.Errorf("baton-aws: iam.GetPolicyVersion failed for %s: %w", policyARN, err))
 	}
 	if ver.PolicyVersion == nil {
 		return "", fmt.Errorf("baton-aws: iam.GetPolicyVersion returned no version for %s", policyARN)

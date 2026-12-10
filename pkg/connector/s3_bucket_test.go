@@ -1,10 +1,13 @@
 package connector
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,7 +25,10 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/connectorbuilder"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
+	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -762,4 +768,65 @@ func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, profileOf(t, r), s3BucketAnyPrincipalWriteProfileField)
 	}
+}
+
+// listS3BucketsLogged lists every page of an account with the given sync ID and
+// returns the Info-and-above log entries written along the way.
+func listS3BucketsLogged(t *testing.T, b *s3BucketResourceType, syncID string) []map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zapcore.InfoLevel)
+	ctx := ctxzap.ToContext(context.Background(), zap.New(core))
+	token := ""
+	for {
+		_, results, err := b.List(ctx, nil, resourceSdk.SyncOpAttrs{SyncID: syncID, PageToken: pagination.Token{Token: token}})
+		require.NoError(t, err)
+		if results == nil || results.NextPageToken == "" {
+			var entries []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				entry := map[string]any{}
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				entries = append(entries, entry)
+			}
+			return entries
+		}
+		token = results.NextPageToken
+	}
+}
+
+func TestS3BucketAllUnavailableLogsOncePerAccount(t *testing.T) {
+	denied := policyErr(s3APIError("AccessDenied"))
+	fake := &fakeS3{
+		listPages: map[string]*s3.ListBucketsOutput{
+			"":      {Buckets: []s3Types.Bucket{bucket("a", "us-east-1")}, ContinuationToken: awsSdk.String("tok-2")},
+			"tok-2": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}},
+		},
+		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"a": denied, "b": denied},
+	}
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+
+	entries := listS3BucketsLogged(t, b, "sync-1")
+	require.Len(t, entries, 1, "one log for the account, not one per page")
+	require.Equal(t, "info", entries[0]["level"])
+	require.Contains(t, entries[0]["msg"], "s3:GetBucketPolicy is likely missing")
+	require.Equal(t, testCallingAccountID, entries[0]["account_id"])
+	require.Empty(t, b.policyTally, "the tally is dropped when the account is done")
+}
+
+func TestS3BucketSomeReadableDoesNotLogUnavailableSummary(t *testing.T) {
+	fake := &fakeS3{
+		listPages: map[string]*s3.ListBucketsOutput{
+			"":      {Buckets: []s3Types.Bucket{bucket("a", "us-east-1")}, ContinuationToken: awsSdk.String("tok-2")},
+			"tok-2": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}},
+		},
+		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){
+			"a": policyErr(s3APIError("AccessDenied")),
+			"b": policyOK(`{}`),
+		},
+	}
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	require.Empty(t, listS3BucketsLogged(t, b, "sync-1"))
 }

@@ -102,6 +102,18 @@ type s3BucketResourceType struct {
 	writeEntitlement bool
 	// grants is set when sync-s3-bucket-grants is on; see s3_bucket_grants.go.
 	grants *s3GrantsLoader
+
+	// policyTally counts, per account and sync, how many buckets were listed and
+	// how many had an unreadable policy, across the account's pages. Entries are
+	// removed when the account's last page is tallied.
+	policyTallyMu sync.Mutex
+	policyTally   map[string]*bucketPolicyTally
+}
+
+// bucketPolicyTally is one account's running bucket counts within a sync.
+type bucketPolicyTally struct {
+	total       int
+	unavailable int
 }
 
 func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
@@ -178,12 +190,13 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		buckets = append(buckets, bucket)
 	}
 
-	rv, err := o.bucketResources(ctx, scope, buckets)
+	rv, unavailable, err := o.bucketResources(ctx, scope, buckets)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	next := awsSdk.ToString(resp.ContinuationToken)
+	o.tallyPolicyStatuses(ctx, opts.SyncID, accountID, len(rv), unavailable, next == "")
 	if next == "" {
 		return rv, nil, nil
 	}
@@ -202,7 +215,7 @@ func (o *s3BucketResourceType) bucketResources(
 	ctx context.Context,
 	scope bucketScope,
 	buckets []s3Types.Bucket,
-) ([]*v2.Resource, error) {
+) ([]*v2.Resource, int, error) {
 	// errgroup cancels the remaining reads on the first failure and returns that
 	// failure, not the cancellations it caused.
 	g, readCtx := errgroup.WithContext(ctx)
@@ -233,10 +246,10 @@ func (o *s3BucketResourceType) bucketResources(
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	rv := make([]*v2.Resource, 0, len(results))
@@ -250,16 +263,39 @@ func (o *s3BucketResourceType) bucketResources(
 			unavailable++
 		}
 	}
-	// A role missing s3:GetBucketPolicy looks, bucket by bucket, exactly like
-	// buckets that deny reading their policy. When a whole page is unreadable,
-	// say so once so the missing permission can be diagnosed.
-	if len(rv) > 0 && unavailable == len(rv) {
-		ctxzap.Extract(ctx).Info("baton-aws: no bucket policy on this page could be read; if no bucket denies reading its policy, check s3:GetBucketPolicy on the connector role",
-			zap.String("account_id", scope.accountID),
-			zap.Int("buckets", len(rv)),
+	return rv, unavailable, nil
+}
+
+// tallyPolicyStatuses adds one page's counts to the account's running tally and,
+// on the account's last page, logs once when every one of its buckets was
+// unavailable. A role missing s3:GetBucketPolicy looks, bucket by bucket,
+// exactly like buckets that deny reading their policy, so this is the only hint
+// that the permission is missing. Info, not Warn: it can be legitimate.
+func (o *s3BucketResourceType) tallyPolicyStatuses(ctx context.Context, syncID, accountID string, total, unavailable int, lastPage bool) {
+	key := syncID + "/" + accountID
+	o.policyTallyMu.Lock()
+	if o.policyTally == nil {
+		o.policyTally = map[string]*bucketPolicyTally{}
+	}
+	t := o.policyTally[key]
+	if t == nil {
+		t = &bucketPolicyTally{}
+		o.policyTally[key] = t
+	}
+	t.total += total
+	t.unavailable += unavailable
+	done := *t
+	if lastPage {
+		delete(o.policyTally, key)
+	}
+	o.policyTallyMu.Unlock()
+
+	if lastPage && done.total > 0 && done.unavailable == done.total {
+		ctxzap.Extract(ctx).Info("baton-aws: no bucket policy in this account could be read (every bucket is unavailable); s3:GetBucketPolicy is likely missing on the role for this account",
+			zap.String("account_id", accountID),
+			zap.Int("buckets", done.total),
 		)
 	}
-	return rv, nil
 }
 
 // bucketPolicyResult is what reading one bucket's policy produced.
@@ -280,7 +316,7 @@ type bucketPolicyResult struct {
 //   - AccessDenied: an explicit deny in the bucket policy, an SCP or a VPC
 //     endpoint policy can block s3:GetBucketPolicy even for an administrator.
 //     A role missing s3:GetBucketPolicy altogether also lands here, for every
-//     bucket; bucketResources logs once for each page that is entirely unavailable.
+//     bucket; List logs once for an account whose buckets are all unavailable.
 //   - MethodNotAllowed: S3's answer when the caller is not in the owner account.
 //   - NoSuchBucket: deleted since it was listed; it is left out of the page.
 //
