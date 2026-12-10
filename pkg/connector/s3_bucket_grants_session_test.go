@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/conductorone/baton-aws/internal/awspolicy"
@@ -324,7 +325,7 @@ func TestLoadManagedPolicyDocumentsFetchesOnlyMissing(t *testing.T) {
 	api := &fakeGrantsIAM{managed: map[string]string{
 		a: "SHOULD-NOT-BE-READ", b: grantsPolicy("Allow", `"s3:GetObject"`, `"*"`), c: grantsPolicy("Deny", `"s3:*"`, `"*"`),
 	}}
-	got, err := loadManagedPolicyDocuments(context.Background(), api, ss, []string{a, b, c})
+	got, err := loadManagedPolicyDocuments(context.Background(), api, ss, grantsAcct, []string{a, b, c})
 	require.NoError(t, err)
 	require.Equal(t, docA, got[a])
 	require.Len(t, got, 3)
@@ -332,7 +333,7 @@ func TestLoadManagedPolicyDocumentsFetchesOnlyMissing(t *testing.T) {
 
 	// What was fetched is now stored: nothing is fetched again.
 	api2 := &fakeGrantsIAM{}
-	got2, err := loadManagedPolicyDocuments(context.Background(), api2, ss, []string{a, b, c})
+	got2, err := loadManagedPolicyDocuments(context.Background(), api2, ss, grantsAcct, []string{a, b, c})
 	require.NoError(t, err)
 	require.Equal(t, got, got2)
 	require.Empty(t, api2.fetched)
@@ -341,8 +342,77 @@ func TestLoadManagedPolicyDocumentsFetchesOnlyMissing(t *testing.T) {
 func TestLoadManagedPolicyDocumentsDisabledStoreFetchesAll(t *testing.T) {
 	const a = "arn:aws:iam::aws:policy/A"
 	api := &fakeGrantsIAM{managed: map[string]string{a: grantsPolicy("Allow", `"s3:*"`, `"*"`)}}
-	got, err := loadManagedPolicyDocuments(context.Background(), api, &disabledSessionStore{}, []string{a})
+	got, err := loadManagedPolicyDocuments(context.Background(), api, &disabledSessionStore{}, grantsAcct, []string{a})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, []string{a}, api.fetched)
+}
+
+// corruptSessionRebuilds seeds the store from a first build, applies corrupt to
+// it, and requires a fresh loader to rebuild from IAM (two calls) to the same
+// grants, without failing.
+func corruptSessionRebuilds(t *testing.T, corrupt func(ss *sessionFake)) {
+	t.Helper()
+	ss := newSessionFake()
+	api := fixtureIAM()
+	loader := &s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api, nil }}
+	want := sessionGrantsFor(t, loader, ss, "")
+	require.NotEmpty(t, want)
+	corrupt(ss)
+	api2 := fixtureIAM()
+	loader2 := &s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api2, nil }}
+	require.Equal(t, want, sessionGrantsFor(t, loader2, ss, ""))
+	require.GreaterOrEqual(t, api2.calls, 1, "rebuilt from IAM")
+}
+
+func firstChunkKey(t *testing.T, ss *sessionFake) string {
+	t.Helper()
+	for k := range ss.data {
+		if strings.HasPrefix(k, "s3grants:acct:"+grantsAcct+":chunk:") {
+			return k
+		}
+	}
+	t.Fatal("no chunk stored")
+	return ""
+}
+
+func TestS3GrantsSessionCorruptManifestRebuilds(t *testing.T) {
+	corruptSessionRebuilds(t, func(ss *sessionFake) { ss.data[s3AccountManifestKey(grantsAcct)] = []byte("not json") })
+}
+
+func TestS3GrantsSessionUnknownFormatRebuilds(t *testing.T) {
+	corruptSessionRebuilds(t, func(ss *sessionFake) {
+		ss.data[s3AccountManifestKey(grantsAcct)] = []byte(`{"v":99,"b":"x","n":1}`)
+	})
+}
+
+func TestS3GrantsSessionCorruptChunkRebuilds(t *testing.T) {
+	corruptSessionRebuilds(t, func(ss *sessionFake) { ss.data[firstChunkKey(t, ss)] = []byte(`{"not":"an array"}`) })
+}
+
+func TestS3GrantsSessionUnknownPrincipalTypeRebuilds(t *testing.T) {
+	corruptSessionRebuilds(t, func(ss *sessionFake) {
+		k := firstChunkKey(t, ss)
+		ss.data[k] = []byte(strings.ReplaceAll(string(ss.data[k]), `"t":"iam_user"`, `"t":"mystery"`))
+		require.Contains(t, string(ss.data[k]), "mystery")
+	})
+}
+
+func TestS3GrantsSessionErrorNamesAccount(t *testing.T) {
+	_, _, err := readS3AccountSession(context.Background(), &failingSessionStore{}, grantsAcct)
+	require.ErrorContains(t, err, "baton-aws: session store: reading manifest for account "+grantsAcct)
+	require.NotContains(t, err.Error(), "Session Storage")
+}
+
+func TestLoadManagedPolicyDocumentsBadCachedDocumentIsRefetched(t *testing.T) {
+	const a, b = "arn:aws:iam::aws:policy/A", "arn:aws:iam::aws:policy/B"
+	good := grantsPolicy("Allow", `"s3:*"`, `"*"`)
+	ss := newSessionFake()
+	ss.data[s3GrantsManagedPolicyCacheKeyPrefix+a] = []byte(`12`)          // not a JSON string
+	ss.data[s3GrantsManagedPolicyCacheKeyPrefix+b] = []byte(`"{not json"`) // a string, not a policy
+	api := &fakeGrantsIAM{managed: map[string]string{a: good, b: good}}
+	got, err := loadManagedPolicyDocuments(context.Background(), api, ss, grantsAcct, []string{a, b})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{a: good, b: good}, got)
+	require.ElementsMatch(t, []string{a, b}, api.fetched)
 }

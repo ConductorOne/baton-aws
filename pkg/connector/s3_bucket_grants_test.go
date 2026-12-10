@@ -46,6 +46,8 @@ type fakeGrantsIAM struct {
 	fetched []string
 	// policyErr, when set, is returned by GetPolicy.
 	policyErr error
+	// versionErr, when set, is returned by GetPolicyVersion.
+	versionErr error
 }
 
 func (f *fakeGrantsIAM) GetAccountAuthorizationDetails(_ context.Context, in *iam.GetAccountAuthorizationDetailsInput, _ ...func(*iam.Options)) (*iam.GetAccountAuthorizationDetailsOutput, error) {
@@ -73,6 +75,9 @@ func (f *fakeGrantsIAM) GetPolicy(_ context.Context, in *iam.GetPolicyInput, _ .
 }
 
 func (f *fakeGrantsIAM) GetPolicyVersion(_ context.Context, in *iam.GetPolicyVersionInput, _ ...func(*iam.Options)) (*iam.GetPolicyVersionOutput, error) {
+	if f.versionErr != nil {
+		return nil, f.versionErr
+	}
 	doc := f.managed[awsSdk.ToString(in.PolicyArn)]
 	return &iam.GetPolicyVersionOutput{PolicyVersion: &iamTypes.PolicyVersion{Document: awsSdk.String(url.PathEscape(doc))}}, nil
 }
@@ -406,14 +411,31 @@ func TestS3BucketGrantsPaging(t *testing.T) {
 }
 
 func TestS3BucketGrantsPolicyNoSuchEntityFailsSync(t *testing.T) {
-	api := fixtureIAM()
-	api.policyErr = &iamTypes.NoSuchEntityException{Message: awsSdk.String("policy not found")}
-	o := newGrantsSyncer(api)
-	_, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
-	require.Error(t, err)
-	require.NotEqual(t, codes.NotFound, status.Code(err))
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.ErrorContains(t, err, "baton-aws: policy arn:aws:iam::aws:policy/AmazonS3FullAccess attached to a principal could not be read")
+	const policyARN = "arn:aws:iam::aws:policy/AmazonS3FullAccess"
+	for op, set := range map[string]func(*fakeGrantsIAM, error){
+		"iam.GetPolicy":        func(f *fakeGrantsIAM, e error) { f.policyErr = e },
+		"iam.GetPolicyVersion": func(f *fakeGrantsIAM, e error) { f.versionErr = e },
+	} {
+		t.Run(op, func(t *testing.T) {
+			api := fixtureIAM()
+			set(api, &iamTypes.NoSuchEntityException{Message: awsSdk.String("policy not found")})
+			o := newGrantsSyncer(api)
+			_, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{SyncID: "s1"})
+			require.Error(t, err)
+			require.NotEqual(t, codes.NotFound, status.Code(err))
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.ErrorContains(t, err, "baton-aws: "+op+": policy "+policyARN+" attached to a principal could not be read")
+			require.Equal(t, 1, strings.Count(err.Error(), policyARN), "the policy ARN appears once")
+		})
+	}
+}
+
+func TestWrapManagedPolicyReadErrorOtherErrorsKeepChainAndPrefixOnce(t *testing.T) {
+	cause := errors.New("boom")
+	err := wrapManagedPolicyReadError("iam.GetPolicy", "arn:aws:iam::aws:policy/X", cause)
+	require.ErrorIs(t, err, cause)
+	require.Equal(t, 1, strings.Count(err.Error(), "baton-aws:"))
+	require.Contains(t, err.Error(), "iam.GetPolicy failed for arn:aws:iam::aws:policy/X")
 }
 
 func TestS3BucketGrantsMissingGroupFails(t *testing.T) {

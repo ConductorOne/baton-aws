@@ -12,6 +12,8 @@ import (
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/session"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
+	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
+	"go.uber.org/zap"
 )
 
 const (
@@ -142,8 +144,9 @@ func (c s3CompactPrincipal) expand() (s3GrantPrincipal, error) {
 	return s3GrantPrincipal{resourceType: rt, identity: id, mayWrite: id.MayWriteByIdentityPolicy()}, nil
 }
 
-// compactS3Account converts a built account to its stored form and back; the
-// session store holds the former. Evaluation results are identical.
+// compactS3Account converts a built account to its stored form (expandS3Account
+// converts back). Evaluation results are identical, and the stored form is far
+// smaller than the full policy documents.
 func compactS3Account(data *s3AccountPolicies) []s3CompactPrincipal {
 	out := make([]s3CompactPrincipal, 0, len(data.principals))
 	for _, p := range data.principals {
@@ -201,34 +204,55 @@ func s3SessionDisabled(err error) bool {
 }
 
 // readS3AccountSession loads an account from the session store. found is false
-// on a miss, a format mismatch or a missing chunk (all rebuild).
+// when the entry cannot be used (absent, written by another format version,
+// missing a chunk, or undecodable): the caller rebuilds from IAM, which is always
+// correct, so unreadable cached data is never worth failing a sync over. Only
+// real store errors are returned.
 func readS3AccountSession(ctx context.Context, ss sessions.SessionStore, accountID string) (*s3AccountPolicies, bool, error) {
-	m, found, err := session.GetJSON[s3AccountManifest](ctx, ss, s3AccountManifestKey(accountID))
-	if err != nil {
-		return nil, false, err
-	}
-	if !found || m.Format != s3AccountSessionFormat || m.Chunks < 0 {
+	l := ctxzap.Extract(ctx)
+	miss := func(reason string, err error) (*s3AccountPolicies, bool, error) {
+		l.Debug("baton-aws: stored s3 grants policies are unusable, rebuilding from IAM",
+			zap.String("account_id", accountID), zap.String("reason", reason), zap.Error(err))
 		return nil, false, nil
+	}
+	manifestKey := s3AccountManifestKey(accountID)
+	raw, found, err := ss.Get(ctx, manifestKey)
+	if err != nil {
+		return nil, false, fmt.Errorf("baton-aws: session store: reading manifest for account %s: %w", accountID, err)
+	}
+	if !found {
+		return nil, false, nil
+	}
+	var m s3AccountManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return miss("manifest does not decode", err)
+	}
+	if m.Format != s3AccountSessionFormat || m.Chunks < 0 {
+		return miss("manifest has an unknown format", nil)
 	}
 	keys := make([]string, m.Chunks)
 	for i := range keys {
 		keys[i] = s3AccountChunkKey(accountID, m.BuildID, i)
 	}
-	got, err := session.GetManyJSON[[]s3CompactPrincipal](ctx, ss, keys)
+	got, err := session.UnrollGetMany[[]byte](ctx, ss, keys)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("baton-aws: session store: reading chunks for account %s: %w", accountID, err)
 	}
 	var all []s3CompactPrincipal
 	for _, k := range keys {
-		chunk, ok := got[k]
+		b, ok := got[k]
 		if !ok {
-			return nil, false, nil
+			return miss("a chunk is missing", nil)
+		}
+		var chunk []s3CompactPrincipal
+		if err := json.Unmarshal(b, &chunk); err != nil {
+			return miss("a chunk does not decode", err)
 		}
 		all = append(all, chunk...)
 	}
 	data, err := expandS3Account(all)
 	if err != nil {
-		return nil, false, err
+		return miss("a stored principal is not usable", err)
 	}
 	return data, true, nil
 }
@@ -249,18 +273,23 @@ func writeS3AccountSession(ctx context.Context, ss sessions.SessionStore, accoun
 		items[s3AccountChunkKey(accountID, buildID, i)] = c
 	}
 	if err := session.SetManyJSON(ctx, ss, items); err != nil {
-		return err
+		return fmt.Errorf("baton-aws: session store: writing chunks for account %s: %w", accountID, err)
 	}
-	return session.SetJSON(ctx, ss, s3AccountManifestKey(accountID), s3AccountManifest{
+	err = session.SetJSON(ctx, ss, s3AccountManifestKey(accountID), s3AccountManifest{
 		Format: s3AccountSessionFormat, BuildID: buildID, Chunks: len(chunks),
 	})
+	if err != nil {
+		return fmt.Errorf("baton-aws: session store: writing manifest for account %s: %w", accountID, err)
+	}
+	return nil
 }
 
 // loadManagedPolicyDocuments returns the document of each AWS-managed policy
 // ARN, as raw JSON. It reads the session store in one batch, fetches only the
 // missing ones from IAM, and stores what it fetched. A disabled or absent store
-// means everything comes from IAM.
-func loadManagedPolicyDocuments(ctx context.Context, api s3GrantsIAMAPI, ss sessions.SessionStore, arns []string) (map[string]string, error) {
+// means everything comes from IAM. A cached document that does not parse counts
+// as missing and is fetched again. accountID only labels errors and logs.
+func loadManagedPolicyDocuments(ctx context.Context, api s3GrantsIAMAPI, ss sessions.SessionStore, accountID string, arns []string) (map[string]string, error) {
 	out := make(map[string]string, len(arns))
 	if len(arns) == 0 {
 		return out, nil
@@ -271,17 +300,30 @@ func loadManagedPolicyDocuments(ctx context.Context, api s3GrantsIAMAPI, ss sess
 		for i, a := range arns {
 			keys[i] = s3GrantsManagedPolicyCacheKeyPrefix + a
 		}
-		got, err := session.GetManyJSON[string](ctx, ss, keys)
+		got, err := session.UnrollGetMany[[]byte](ctx, ss, keys)
 		switch {
 		case s3SessionDisabled(err):
 			useStore = false
 		case err != nil:
-			return nil, fmt.Errorf("baton-aws: Session Storage reading operation failed: %w", err)
+			return nil, fmt.Errorf("baton-aws: session store: reading managed policies for account %s: %w", accountID, err)
 		default:
 			for _, a := range arns {
-				if raw, ok := got[s3GrantsManagedPolicyCacheKeyPrefix+a]; ok {
-					out[a] = raw
+				b, ok := got[s3GrantsManagedPolicyCacheKeyPrefix+a]
+				if !ok {
+					continue
 				}
+				var raw string
+				if err := json.Unmarshal(b, &raw); err != nil {
+					ctxzap.Extract(ctx).Debug("baton-aws: stored managed policy does not decode, fetching it from IAM",
+						zap.String("account_id", accountID), zap.String("policy_arn", a), zap.Error(err))
+					continue
+				}
+				if _, err := awspolicy.ParseDocument(raw); err != nil {
+					ctxzap.Extract(ctx).Debug("baton-aws: stored managed policy does not parse, fetching it from IAM",
+						zap.String("account_id", accountID), zap.String("policy_arn", a), zap.Error(err))
+					continue
+				}
+				out[a] = raw
 			}
 		}
 	}
@@ -302,7 +344,7 @@ func loadManagedPolicyDocuments(ctx context.Context, api s3GrantsIAMAPI, ss sess
 	}
 	if useStore && len(fetched) > 0 {
 		if err := session.SetManyJSON(ctx, ss, fetched); err != nil && !s3SessionDisabled(err) {
-			return nil, fmt.Errorf("baton-aws: Session Storage writing operation failed: %w", err)
+			return nil, fmt.Errorf("baton-aws: session store: writing managed policies for account %s: %w", accountID, err)
 		}
 	}
 	return out, nil

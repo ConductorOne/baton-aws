@@ -192,9 +192,9 @@ func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Re
 			}
 		}
 		// Emitted for every matching principal whatever types this run syncs: the
-		// syncer drops, at ingest, a grant whose principal type is not scheduled
-		// (baton-sdk v0.47.1 pkg/sync/ingest_filter.go:331-337), so a run that
-		// leaves out iam_user, role or group simply carries no grants for it.
+		// SDK's ingest filter (scheduledResourceTypeExists) drops grants whose
+		// principal type the run doesn't schedule, so a run that leaves out
+		// iam_user, role or group simply carries no grants for it.
 		grants = append(grants, grantSdk.NewGrant(target, s3WriteEntitlement, principalID, grantOpts...))
 	}
 	return grants, &resourceSdk.SyncOpResults{NextPageToken: nextToken}, nil
@@ -235,7 +235,7 @@ type s3AccountPolicies struct {
 // s3GrantsLoader builds each account's s3AccountPolicies once and shares it
 // between the Grants calls of all that account's buckets.
 //
-// Why two levels: in Lambda mode every ListGrants page is its own invocation, and
+// Why two levels: in Lambda mode each connector RPC is its own invocation, and
 // consecutive calls of one sync can land in different processes or containers,
 // concurrently, with no shared memory. The session store (scoped per sync by the
 // SDK) is what persists between them, so the account is kept there in a compact
@@ -244,6 +244,12 @@ type s3AccountPolicies struct {
 // store (disabled or absent) it falls back to memory alone. A new SyncID reloads;
 // entries are per-call pointers, so data from two syncs is never mixed, and
 // concurrent builders of one account write identical data.
+//
+// A cold invocation costs one manifest read, about ceil(size/4 MB) chunk reads
+// (the store's per-value limit; chunks are cut well below it) and a full decode.
+// Chunks left behind by racing builds are keyed by build ID and never read once
+// a newer manifest is written; they live only until the sync ends, because the
+// SDK's connector Cleanup clears the session store for the sync at its end.
 type s3GrantsLoader struct {
 	// iamFor returns the IAM client for an account: the connector's own client for
 	// the calling account, the cross-account client for a member account.
@@ -268,7 +274,7 @@ func (l *s3GrantsLoader) loadSession(ctx context.Context, ss sessions.SessionSto
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("baton-aws: reading s3 grants policies for account %s from the session store: %w", accountID, err)
+		return nil, false, err
 	}
 	return data, found, nil
 }
@@ -286,7 +292,7 @@ func (l *s3GrantsLoader) storeSession(ctx context.Context, ss sessions.SessionSt
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("baton-aws: storing s3 grants policies for account %s in the session store: %w", accountID, err)
+		return err
 	}
 	return nil
 }
@@ -412,7 +418,7 @@ func loadS3AccountPolicies(ctx context.Context, api s3GrantsIAMAPI, ss sessions.
 	}
 
 	arns := awsManagedARNsToFetch(details)
-	raws, err := loadManagedPolicyDocuments(ctx, api, ss, arns)
+	raws, err := loadManagedPolicyDocuments(ctx, api, ss, accountID, arns)
 	if err != nil {
 		return nil, err
 	}
@@ -481,24 +487,25 @@ func awsManagedARNsToFetch(details s3AuthDetails) []string {
 	return out
 }
 
-// wrapManagedPolicyReadError wraps an error from reading a managed policy that is
-// attached to a principal. IAM's NoSuchEntity would otherwise become codes.NotFound,
-// which the syncer treats as a non-fatal warning, silently dropping every bucket
-// grant that policy contributes. A policy attached to a principal must exist, so
-// it fails the sync instead.
-func wrapManagedPolicyReadError(policyARN string, err error) error {
+// wrapManagedPolicyReadError wraps the raw AWS error of op (the IAM call that
+// read policyARN, a managed policy attached to a principal). IAM's NoSuchEntity
+// would otherwise become codes.NotFound, which the syncer treats as a non-fatal
+// warning, silently dropping every bucket grant that policy contributes. A policy
+// attached to a principal must exist, so it fails the sync instead.
+func wrapManagedPolicyReadError(op, policyARN string, err error) error {
 	var noSuchEntity *iamTypes.NoSuchEntityException
 	if errors.As(err, &noSuchEntity) {
-		return status.Error(codes.FailedPrecondition, fmt.Sprintf("baton-aws: policy %s attached to a principal could not be read: %v", policyARN, err))
+		// A status error cannot carry %w; the message keeps the AWS text and request ID.
+		return status.Errorf(codes.FailedPrecondition, "baton-aws: %s: policy %s attached to a principal could not be read: %v", op, policyARN, err)
 	}
-	return wrapAWSError(err)
+	return wrapAWSError(fmt.Errorf("baton-aws: %s failed for %s: %w", op, policyARN, err))
 }
 
 // fetchManagedPolicyDocument reads the default version of an AWS-managed policy.
 func fetchManagedPolicyDocument(ctx context.Context, api s3GrantsIAMAPI, policyARN string) (string, error) {
 	pol, err := api.GetPolicy(ctx, &iam.GetPolicyInput{PolicyArn: awsSdk.String(policyARN)})
 	if err != nil {
-		return "", wrapManagedPolicyReadError(policyARN, fmt.Errorf("baton-aws: iam.GetPolicy failed for %s: %w", policyARN, err))
+		return "", wrapManagedPolicyReadError("iam.GetPolicy", policyARN, err)
 	}
 	if pol.Policy == nil {
 		return "", fmt.Errorf("baton-aws: iam.GetPolicy returned no policy for %s", policyARN)
@@ -508,7 +515,7 @@ func fetchManagedPolicyDocument(ctx context.Context, api s3GrantsIAMAPI, policyA
 		VersionId: pol.Policy.DefaultVersionId,
 	})
 	if err != nil {
-		return "", wrapManagedPolicyReadError(policyARN, fmt.Errorf("baton-aws: iam.GetPolicyVersion failed for %s: %w", policyARN, err))
+		return "", wrapManagedPolicyReadError("iam.GetPolicyVersion", policyARN, err)
 	}
 	if ver.PolicyVersion == nil {
 		return "", fmt.Errorf("baton-aws: iam.GetPolicyVersion returned no version for %s", policyARN)
