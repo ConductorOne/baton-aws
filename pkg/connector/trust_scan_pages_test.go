@@ -743,3 +743,85 @@ func TestTrustScanParseErrorFailsThePage(t *testing.T) {
 		assert.Equal(t, "service:lambda.amazonaws.com", res.services[0].id)
 	})
 }
+
+// setFailingSessionStore reads from the memory store and fails every write.
+type setFailingSessionStore struct {
+	*memorySessionStore
+}
+
+func (s *setFailingSessionStore) Set(context.Context, string, []byte, ...sessions.SessionStoreOption) error {
+	return errors.New("store write failed")
+}
+
+func storedAssume(t *testing.T, ss sessions.SessionStore, accountID string) string {
+	t.Helper()
+	decision, err := readAccountAssume(context.Background(), ss, accountID)
+	require.NoError(t, err)
+	return decision
+}
+
+// With no stored decision, a permanent assume error and an ok decision that
+// another caller stores first, the page fails as Unavailable with the real
+// assume error in the message. The stored decision stays ok.
+func TestTrustScanLoadClientRaceKeepsAssumeError(t *testing.T) {
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: onePage()})
+	assume := stsAccessDenied()
+	h.src.iamForAccount = func(ctx context.Context, id string) (iam.ListRolesAPIClient, error) {
+		// Another caller stores ok after the first read and before the skip write.
+		_, err := storeAccountAssume(ctx, h.ss, id, assumeOK)
+		require.NoError(t, err)
+		return nil, assume
+	}
+	client, err := h.src.loadClient(context.Background(), h.ss, testPeerAcct, "")
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Contains(t, err.Error(), testPeerAcct)
+	assert.Contains(t, err.Error(), errCodeAccessDenied)
+	assert.NotContains(t, err.Error(), "%!")
+	assert.Equal(t, assumeOK, storedAssume(t, h.ss, testPeerAcct))
+}
+
+// With ok already stored, an assume error does not store a skip. The page fails
+// as Unavailable through the generic path, and the decision stays ok.
+func TestTrustScanLoadClientStoredOKNeverSkips(t *testing.T) {
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: onePage()})
+	_, err := storeAccountAssume(context.Background(), h.ss, testPeerAcct, assumeOK)
+	require.NoError(t, err)
+	h.assumeErr[testPeerAcct] = stsAccessDenied()
+
+	client, err := h.src.loadClient(context.Background(), h.ss, testPeerAcct, assumeOK)
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Contains(t, err.Error(), testPeerAcct)
+	assert.Equal(t, assumeOK, storedAssume(t, h.ss, testPeerAcct))
+}
+
+// A store write error is returned in both branches that store a decision.
+func TestTrustScanLoadClientStoreWriteErrorIsReturned(t *testing.T) {
+	t.Run("ok after assume success", func(t *testing.T) {
+		h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+			map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: onePage()})
+		store := &setFailingSessionStore{newMemorySessionStore()}
+		client, err := h.src.loadClient(context.Background(), store, testPeerAcct, "")
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.Contains(t, err.Error(), "store write failed")
+		assert.Contains(t, err.Error(), testPeerAcct)
+	})
+	t.Run("skip after permanent assume error", func(t *testing.T) {
+		h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+			map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: onePage()})
+		h.assumeErr[testPeerAcct] = stsAccessDenied()
+		store := &setFailingSessionStore{newMemorySessionStore()}
+		client, err := h.src.loadClient(context.Background(), store, testPeerAcct, "")
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.Contains(t, err.Error(), "store write failed")
+		assert.Contains(t, err.Error(), testPeerAcct)
+		assert.Empty(t, storedAssume(t, store, testPeerAcct))
+	})
+}
