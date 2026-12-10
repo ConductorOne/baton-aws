@@ -232,15 +232,18 @@ type s3AccountPolicies struct {
 	principals []s3GrantPrincipal
 }
 
-// s3GrantsLoader builds each account's s3AccountPolicies once per sync and shares
-// it between the Grants calls of all that account's buckets.
+// s3GrantsLoader builds each account's s3AccountPolicies once and shares it
+// between the Grants calls of all that account's buckets.
 //
-// Why a per-sync cache: the SDK runs one sync per process, so entries live for that
-// sync only. A new SyncID, or a cold worker, reloads one
-// GetAccountAuthorizationDetails pagination per account instead of one per bucket.
-// AWS-managed policy documents are cached in the session store. Overlapping syncs
-// would only reload: entries are per-call pointers, so data from two syncs is
-// never mixed.
+// Why two levels: in Lambda mode every ListGrants page is its own invocation, and
+// consecutive calls of one sync can land in different processes or containers,
+// concurrently, with no shared memory. The session store (scoped per sync by the
+// SDK) is what persists between them, so the account is kept there in a compact
+// form (only the statements that can match s3:PutObject or s3:DeleteObject) and
+// the in-memory entry is only a fast path for a warm process. Without a session
+// store (disabled or absent) it falls back to memory alone. A new SyncID reloads;
+// entries are per-call pointers, so data from two syncs is never mixed, and
+// concurrent builders of one account write identical data.
 type s3GrantsLoader struct {
 	// iamFor returns the IAM client for an account: the connector's own client for
 	// the calling account, the cross-account client for a member account.
@@ -249,6 +252,49 @@ type s3GrantsLoader struct {
 	mu      sync.Mutex
 	syncID  string
 	entries map[string]*s3AccountEntry
+
+	sessionDisabledLog sync.Once
+}
+
+// loadSession reads the account from the session store. A disabled or absent
+// store is a miss; any other store error fails the load.
+func (l *s3GrantsLoader) loadSession(ctx context.Context, ss sessions.SessionStore, accountID string) (*s3AccountPolicies, bool, error) {
+	if ss == nil {
+		return nil, false, nil
+	}
+	data, found, err := readS3AccountSession(ctx, ss, accountID)
+	if s3SessionDisabled(err) {
+		l.logSessionDisabled(ctx)
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("baton-aws: reading s3 grants policies for account %s from the session store: %w", accountID, err)
+	}
+	return data, found, nil
+}
+
+// storeSession shares a freshly built account with the other invocations of the
+// sync. Chunks go first and the manifest last, so a reader never sees a manifest
+// without its chunks.
+func (l *s3GrantsLoader) storeSession(ctx context.Context, ss sessions.SessionStore, accountID string, data *s3AccountPolicies) error {
+	if ss == nil {
+		return nil
+	}
+	err := writeS3AccountSession(ctx, ss, accountID, data)
+	if s3SessionDisabled(err) {
+		l.logSessionDisabled(ctx)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("baton-aws: storing s3 grants policies for account %s in the session store: %w", accountID, err)
+	}
+	return nil
+}
+
+func (l *s3GrantsLoader) logSessionDisabled(ctx context.Context) {
+	l.sessionDisabledLog.Do(func() {
+		ctxzap.Extract(ctx).Debug("baton-aws: session store is disabled, s3 grants policies are cached in memory only")
+	})
 }
 
 type s3AccountEntry struct {
@@ -301,12 +347,21 @@ func (l *s3GrantsLoader) policies(ctx context.Context, opts resourceSdk.SyncOpAt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if data, found, err := l.loadSession(ctx, opts.Session, accountID); err != nil {
+		return nil, err
+	} else if found {
+		e.data = data
+		return data, nil
+	}
 	api, err := l.iamFor(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
 	data, err := loadS3AccountPolicies(ctx, api, opts.Session, accountID)
 	if err != nil {
+		return nil, err
+	}
+	if err := l.storeSession(ctx, opts.Session, accountID, data); err != nil {
 		return nil, err
 	}
 	e.data = data
@@ -356,25 +411,74 @@ func loadS3AccountPolicies(ctx context.Context, api s3GrantsIAMAPI, ss sessions.
 		marker = out.Marker
 	}
 
-	awsManaged := map[string]*awspolicy.Document{}
-	fetch := func(policyARN string) (*awspolicy.Document, error) {
-		if doc, ok := awsManaged[policyARN]; ok {
-			return doc, nil
-		}
-		raw, err := getOrSetCache(ctx, ss, s3GrantsManagedPolicyCacheKeyPrefix+policyARN, func() (string, error) {
-			return fetchManagedPolicyDocument(ctx, api, policyARN)
-		})
-		if err != nil {
-			return nil, err
-		}
+	arns := awsManagedARNsToFetch(details)
+	raws, err := loadManagedPolicyDocuments(ctx, api, ss, arns)
+	if err != nil {
+		return nil, err
+	}
+	awsManaged := make(map[string]*awspolicy.Document, len(raws))
+	for policyARN, raw := range raws {
 		doc, err := awspolicy.ParseDocument(raw)
 		if err != nil {
 			return nil, fmt.Errorf("baton-aws: managed policy %s: %w", policyARN, err)
 		}
 		awsManaged[policyARN] = doc
+	}
+	fetch := func(policyARN string) (*awspolicy.Document, error) {
+		doc, ok := awsManaged[policyARN]
+		if !ok {
+			return nil, fmt.Errorf("baton-aws: managed policy %s was not loaded", policyARN)
+		}
 		return doc, nil
 	}
 	return buildS3AccountPolicies(accountID, details, fetch)
+}
+
+// awsManagedARNsToFetch lists, sorted and deduplicated, the AWS-managed policy
+// ARNs the principals attach or use as a boundary: those not among the account's
+// own customer managed policies. It mirrors what buildS3AccountPolicies asks for.
+func awsManagedARNsToFetch(details s3AuthDetails) []string {
+	local := make(map[string]struct{}, len(details.policies))
+	for _, p := range details.policies {
+		local[awsSdk.ToString(p.Arn)] = struct{}{}
+	}
+	seen := map[string]struct{}{}
+	add := func(policyARN string) {
+		if policyARN == "" || !isAWSManagedPolicyARN(policyARN) {
+			return
+		}
+		if _, ok := local[policyARN]; ok {
+			return
+		}
+		seen[policyARN] = struct{}{}
+	}
+	addAttached := func(as []iamTypes.AttachedPolicy) {
+		for _, a := range as {
+			add(awsSdk.ToString(a.PolicyArn))
+		}
+	}
+	addBoundary := func(b *iamTypes.AttachedPermissionsBoundary) {
+		if b != nil {
+			add(awsSdk.ToString(b.PermissionsBoundaryArn))
+		}
+	}
+	for _, g := range details.groups {
+		addAttached(g.AttachedManagedPolicies)
+	}
+	for _, u := range details.users {
+		addAttached(u.AttachedManagedPolicies)
+		addBoundary(u.PermissionsBoundary)
+	}
+	for _, r := range details.roles {
+		addAttached(r.AttachedManagedPolicies)
+		addBoundary(r.PermissionsBoundary)
+	}
+	out := make([]string, 0, len(seen))
+	for a := range seen {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // wrapManagedPolicyReadError wraps an error from reading a managed policy that is

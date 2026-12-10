@@ -813,7 +813,6 @@ func TestS3BucketAllUnavailableLogsOncePerAccount(t *testing.T) {
 	require.Equal(t, "info", entries[0]["level"])
 	require.Contains(t, entries[0]["msg"], "s3:GetBucketPolicy is likely missing")
 	require.Equal(t, testCallingAccountID, entries[0]["account_id"])
-	require.Empty(t, b.policyTally, "the tally is dropped when the account is done")
 }
 
 func TestS3BucketSomeReadableDoesNotLogUnavailableSummary(t *testing.T) {
@@ -829,4 +828,43 @@ func TestS3BucketSomeReadableDoesNotLogUnavailableSummary(t *testing.T) {
 	}
 	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
 	require.Empty(t, listS3BucketsLogged(t, b, "sync-1"))
+}
+
+// TestS3BucketUnavailableTallyCrossesInvocations runs every page on a fresh
+// syncer, as Lambda mode may: the counts must travel in the page token.
+func TestS3BucketUnavailableTallyCrossesInvocations(t *testing.T) {
+	denied := policyErr(s3APIError("AccessDenied"))
+	newSyncer := func(second func(string) (*s3.GetBucketPolicyOutput, error)) *s3BucketResourceType {
+		fake := &fakeS3{
+			listPages: map[string]*s3.ListBucketsOutput{
+				"":      {Buckets: []s3Types.Bucket{bucket("a", "us-east-1")}, ContinuationToken: awsSdk.String("tok-2")},
+				"tok-2": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}},
+			},
+			policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"a": denied, "b": second},
+		}
+		return s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	}
+	run := func(second func(string) (*s3.GetBucketPolicyOutput, error)) []string {
+		var buf bytes.Buffer
+		core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zapcore.InfoLevel)
+		ctx := ctxzap.ToContext(context.Background(), zap.New(core))
+		token := ""
+		var tokens []string
+		for {
+			_, results, err := newSyncer(second).List(ctx, nil, resourceSdk.SyncOpAttrs{SyncID: "s", PageToken: pagination.Token{Token: token}})
+			require.NoError(t, err)
+			if results == nil || results.NextPageToken == "" {
+				return append(tokens, strings.TrimSpace(buf.String()))
+			}
+			token = results.NextPageToken
+			tokens = append(tokens, token)
+		}
+	}
+
+	out := run(denied)
+	require.Contains(t, out[len(out)-1], "s3:GetBucketPolicy is likely missing")
+	require.Equal(t, 1, strings.Count(out[len(out)-1], "likely missing"))
+
+	out = run(policyOK(`{}`))
+	require.Empty(t, out[len(out)-1])
 }

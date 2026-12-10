@@ -883,3 +883,15 @@ func AnyPrincipalCanWrite(doc *Document, partition, bucket string) (bool, error)
 	}
 	return false, nil
 }
+
+// MayMatchWriteAction reports whether the statement's Action or NotAction could
+// cover s3:PutObject or s3:DeleteObject, for an Allow or a Deny alike. The
+// evaluator ignores every other statement of an identity or boundary document.
+func (st Statement) MayMatchWriteAction() bool {
+	for _, a := range writeActions {
+		if st.actionApplies(a) {
+			return true
+		}
+	}
+	return false
+}
