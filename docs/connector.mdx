@@ -1322,7 +1322,7 @@ resource "aws_iam_role" "ConductorOneIntegration" {
           "Resource": "arn:aws:iam::*:role/OrganizationAccountAccessRole",
           "Condition": {
             "StringEquals": {
-              "aws:ResourceOrgID": "${aws:PrincipalOrgID}"
+              "aws:ResourceOrgID": "$${aws:PrincipalOrgID}"
             }
           }
         }
