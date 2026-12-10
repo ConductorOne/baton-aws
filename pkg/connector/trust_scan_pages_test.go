@@ -303,8 +303,9 @@ func newTestPage(partition, acct string, docs ...string) iam.ListRolesOutput {
 	return out
 }
 
-// Only AccessDenied, AccessDeniedException and RegionDisabledException skip the
-// account. Any other error fails the page and nothing is stored.
+// A permanent AWS error code skips the account, as account_iam does. A network
+// error, a temporary code (Unavailable or DeadlineExceeded), and a canceled
+// context fail the page.
 func TestTrustScanAssumeErrorClassification(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -316,9 +317,9 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 		{"region disabled", wrapAsOperationError(sts.ServiceID, "AssumeRole",
 			&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated in this region"}), true},
 		{"invalid client token", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), false},
+			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), true},
 		{"unknown 4xx code", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), false},
+			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), true},
 		{"plain i/o timeout", errors.New("dial tcp: i/o timeout"), false},
 		{"net op error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
 		{"retries exhausted on net error", wrapAsOperationError(sts.ServiceID, "AssumeRole",
@@ -807,7 +808,7 @@ func storedAssume(t *testing.T, ss sessions.SessionStore, accountID string) stri
 	return decision
 }
 
-// With no stored decision, an AccessDenied assume error and an ok decision that
+// With no stored decision, a permanent assume error and an ok decision that
 // another caller stores first, the page fails as Unavailable with the real
 // assume error in the message. The stored decision stays ok.
 func TestTrustScanLoadClientRaceKeepsAssumeError(t *testing.T) {
@@ -859,7 +860,7 @@ func TestTrustScanLoadClientStoreWriteErrorIsReturned(t *testing.T) {
 		assert.Contains(t, err.Error(), "store write failed")
 		assert.Contains(t, err.Error(), testPeerAcct)
 	})
-	t.Run("skip after AccessDenied assume error", func(t *testing.T) {
+	t.Run("skip after permanent assume error", func(t *testing.T) {
 		h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
 			map[string]*fakeListRoles{testRoleAcct: onePage(), testPeerAcct: onePage()})
 		h.assumeErr[testPeerAcct] = stsAccessDenied()

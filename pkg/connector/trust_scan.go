@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
@@ -322,6 +323,21 @@ func (p *trustScanPlan) next(current string) (string, bool) {
 	return p.Others[i], true
 }
 
+// assumeSkipsAccount reports whether an assume role error means the account is
+// skipped. Only a permanent AWS error code skips it. A network error, a throttle
+// code, an HTTP 5xx and a canceled context do not, so the page fails and is retried.
+func assumeSkipsAccount(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	code := status.Code(wrapAWSError(err))
+	if code == codes.Unavailable || code == codes.DeadlineExceeded {
+		return false
+	}
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr)
+}
+
 // client returns the IAM client of an account, or nil when the account is skipped.
 // The account sync and the scan share one assume decision per account, so the
 // stored decision is read first. A stored skip skips the account. With no
@@ -341,10 +357,10 @@ func (s *trustScanSource) client(ctx context.Context, ss sessions.SessionStore, 
 }
 
 // loadClient assumes into an account. stored is the stored decision: assumeOK or
-// empty. Success stores an ok decision. With no stored decision, the AWS error
-// AccessDenied or RegionDisabledException stores a skip and returns a nil client
-// (see assumeErrorIsPermanentSkip). Any other error fails the page, and nothing
-// is stored, so the SDK retries it: a network error is returned as Unavailable. When the decision is already ok, the scan never skips the account
+// empty. Success stores an ok decision. With no stored decision, a permanent AWS
+// error stores a skip and returns a nil client. Any other error fails the page,
+// and nothing is stored, so the SDK retries it: a network error is returned as
+// Unavailable. When the decision is already ok, the scan never skips the account
 // and never changes the decision, because the account sync emitted its roles.
 func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionStore, accountID, stored string) (iam.ListRolesAPIClient, error) {
 	client, err := s.iamForAccount(ctx, accountID)
@@ -361,7 +377,7 @@ func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionSto
 		}
 		return client, nil
 	}
-	if stored == "" && ctx.Err() == nil && assumeErrorIsPermanentSkip(err) {
+	if stored == "" && assumeSkipsAccount(ctx, err) {
 		ctxzap.Extract(ctx).Debug("baton-aws: skipping account in trust scan",
 			zap.String("accountId", accountID), zap.Error(err))
 		decision, storeErr := storeAccountAssume(ctx, ss, accountID, assumeSkip)
