@@ -194,7 +194,7 @@ Syncing policy documents requires the policy read permissions listed in the IAM 
 
 ## S3 buckets
 
-S3 buckets are an opt-in resource type in C1. The connector syncs each S3 general purpose bucket as a resource, carrying its bucket policy document as a resource attribute in the same `policy_document` field that IAM policies use. In C1, the **S3 Bucket** selection decides whether buckets sync; the local `--sync-resource-types` flag applies only to runs C1 doesn't drive (a one-shot or self-run without a C1 task list), where every resource type syncs unless the flag lists the types to sync. `--sync-resource-types` is an allow-list: a self-hosted deployment that should keep its current scope without the S3 permissions must list the resource types it syncs and leave out `s3_bucket`. Use the resource type IDs, not the names C1 shows: `account`, `account_iam`, `role`, `group`, `iam_user`, `iam_policy`, `inline_policy`, `access-key`, `sso_user`, `sso_group`, `permission_set`, `permission_set_assignment`, `organization`, `organizational_unit`, `s3_bucket`. An unknown ID stops the sync, and a type left out is read as deleted in C1. Otherwise grant `s3:ListAllMyBuckets` and `s3:GetBucketPolicy`.
+S3 buckets are an opt-in resource type in C1. The connector syncs each S3 general purpose bucket as a resource, carrying its bucket policy document as a resource attribute in the same `policy_document` field that IAM policies use. In C1, the **S3 Bucket** selection decides whether buckets sync; the local `--sync-resource-types` flag applies only to runs C1 doesn't drive (a one-shot or self-run), where every resource type syncs unless the flag lists the types to sync. `--sync-resource-types` is an allow-list: a self-hosted deployment that should keep its current scope without the S3 permissions must list the resource types it syncs and leave out `s3_bucket`. Use the resource type IDs, not the names C1 shows: `account`, `account_iam`, `role`, `group`, `iam_user`, `iam_policy`, `inline_policy`, `access-key`, `sso_user`, `sso_group`, `permission_set`, `permission_set_assignment`, `organization`, `organizational_unit`, `s3_bucket`. An unknown ID stops the sync, and a type left out is read as deleted in C1. Otherwise grant `s3:ListAllMyBuckets` and `s3:GetBucketPolicy`.
 
 Each bucket resource carries these attributes:
 
@@ -211,7 +211,7 @@ Buckets carry no entitlements or grants.
 
 Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. The connector's own account's buckets are top level, like its IAM users and roles. Member-account buckets are children of their `account_iam` resource and sync only when `account_iam` is synced. Either way, an access review can be scoped to one AWS account by the `aws_account_id` attribute. Directory buckets (S3 Express One Zone) are not synced.
 
-The setting needs the following permissions on the connector role and, for member accounts, on the role the connector assumes in each one:
+Syncing S3 buckets needs the following permissions on the connector role and, for member accounts, on the role the connector assumes in each one:
 
 ```json
 {
@@ -518,7 +518,7 @@ Next, you will create an inline policy to define the specific data this role can
     * iam:ListUserTags and iam:ListRoleTags: Allow C1 to read the tags on each IAM user and role. The `ListUsers` and `ListRoles` responses do not include tags, so these per-resource calls are the only source.
     * organizations:ListTagsForResource: Allows C1 to read the tags on each AWS account. The `ListAccounts` response has no tags field at all.
 
-    **Optional: S3 Buckets** The JSON above includes these permissions. They are used only when the **S3 Bucket** resource type is synced, in every account the connector syncs. Of the two S3 permissions, only a missing `s3:ListAllMyBuckets` fails the sync; a refused `s3:GetBucketPolicy` syncs the bucket as `unavailable`. See [S3 buckets](#s3-buckets).
+    **Optional: S3 Buckets** The JSON above includes these permissions. They are used only when the **S3 Bucket** resource type is synced, in every account the connector syncs. See [S3 buckets](#s3-buckets).
 
     * s3:ListAllMyBuckets: Allows C1 to list the general purpose buckets in each account.
     * s3:GetBucketPolicy: Allows C1 to read each bucket's policy document.
@@ -859,7 +859,7 @@ The permissions policy below is broken into several sections to align with these
 	- `iam:ListAccessKeys` and `iam:GetAccessKeyLastUsed` let C1 report the most recent access key activity on each IAM user. Enable **Sync secrets** to also sync each key as its own secret resource with per-key activity. When cross-account IAM sync is active, grant both actions to the assumed role in every member account.
 	- `iam:GetLoginProfile` is only needed when **Sync IAM User Console Access** is enabled. It lets C1 report whether an IAM user has a console password.
 	- `organizations:ListTagsForResource`, `iam:ListUserTags` and `iam:ListRoleTags` are only needed when **Sync Resource Tags** is enabled. They let C1 read the tags on each account, IAM user and IAM role. None of the `List*` calls return tags, so these are the only source. If the setting is on and a permission is missing, the sync fails rather than silently omitting tags.
-	- `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` are only needed when the **S3 Bucket** resource type is synced, in every account the connector syncs, including each member account's assumed role. Of the two S3 permissions, only a missing `s3:ListAllMyBuckets` fails the sync; a refused `s3:GetBucketPolicy` syncs the bucket as `unavailable`. See [S3 buckets](#s3-buckets).
+	- `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` are only needed when the **S3 Bucket** resource type is synced, in every account the connector syncs, including each member account's assumed role. See [S3 buckets](#s3-buckets).
     </Step>
     <Step>
     Click **Review Policy**.
@@ -919,7 +919,7 @@ The permissions policy below is broken into several sections to align with these
     **Optional.** Enable **Sync Resource Tags** to publish AWS tags on accounts, IAM users and IAM roles as an `aws_tags` profile field, usable in policy rules. The connector role must include `organizations:ListTagsForResource`, `iam:ListUserTags` and `iam:ListRoleTags`. This adds at least one API call per account, user and role.
     </Step>
     <Step>
-    **Optional.** Opt in to the **S3 Bucket** resource type to sync each S3 bucket with its bucket policy document. Grant `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` in every synced account. Of the two S3 permissions, only a missing `s3:ListAllMyBuckets` fails the sync; a refused `s3:GetBucketPolicy` syncs the bucket as `unavailable`. See [S3 buckets](#s3-buckets).
+    **Optional.** Opt in to the **S3 Bucket** resource type to sync each S3 bucket with its bucket policy document. Grant `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` in every synced account. See [S3 buckets](#s3-buckets).
     </Step>
     <Step>
     **Optional.** If both Organizations support and Identity Center support are enabled, enable **Sync SSO User Last Login** to report Identity Center sign-ins. The connector role must include `cloudtrail:LookupEvents`.
