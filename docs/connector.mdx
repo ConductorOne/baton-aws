@@ -200,7 +200,7 @@ The connector reads the trust policy of each IAM role and syncs the principals t
 - **Service principals** — AWS services such as `lambda.amazonaws.com`. A service principal gets a grant to the role only when the trust policy allows `sts:AssumeRole`.
 - **Identity providers** — SAML and OIDC providers that the trust policy names. A SAML provider gets a grant only with `sts:AssumeRoleWithSAML`. An OIDC provider, by ARN or by bare name such as `cognito-identity.amazonaws.com`, gets a grant only with `sts:AssumeRoleWithWebIdentity`. Each provider carries its kind (`saml` or `oidc`). With AWS Organizations support enabled, a provider ARN has its account as its parent when the connector reads the roles of that account. Every other provider, including a bare name, has no parent.
 
-The setup policies below include the permissions these types need. Each grant is an assignment of the role. A service principal is one resource, even when roles in many accounts trust it. An account that the connector cannot assume into is skipped, as for the account and role types.
+The setup policies below include the permissions these types need. Each grant is an assignment of the role. A service principal is one resource, even when roles in many accounts trust it. An account is skipped for the sync only when the assume role call returns AccessDenied or RegionDisabledException, as for the account and role types. The scan retries any other assume error.
 
 Both types are opt-in. Each type syncs, with its role grants, only when it is enabled.
 
