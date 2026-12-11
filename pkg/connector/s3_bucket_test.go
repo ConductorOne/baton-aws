@@ -383,7 +383,7 @@ func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 		}
 	}
 	require.NotNil(t, accountBuilder)
-	member, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
+	member, err := accountBuilder.parseAssumeRole(context.Background(), nil, identity, types.Account{Id: awsSdk.String(testMemberAccountID)})
 	require.NoError(t, err)
 	declared := map[string]bool{}
 	for _, child := range member {
@@ -395,7 +395,7 @@ func TestAccountIAMAlwaysAnnouncesS3BucketChild(t *testing.T) {
 	require.True(t, declared[resourceTypeIAMUser.Id])
 	// The calling account gets no child annotations: its buckets come from the
 	// top-level List(nil), so annotating it too would list them twice.
-	calling, err := accountBuilder.parseAssumeRole(context.Background(), identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
+	calling, err := accountBuilder.parseAssumeRole(context.Background(), nil, identity, types.Account{Id: awsSdk.String(testCallingAccountID)})
 	require.NoError(t, err)
 	require.Empty(t, calling)
 }

@@ -593,6 +593,60 @@
     },
     {
       "resourceType": {
+        "id": "identity_provider",
+        "displayName": "Identity Provider",
+        "traits": [
+          "TRAIT_APP"
+        ],
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
+          }
+        ]
+      },
+      "optInRequired": true
+    },
+    {
+      "resourceType": {
         "id": "inline_policy",
         "displayName": "Inline Policy",
         "traits": [
@@ -926,9 +980,6 @@
                 "permission": "iam:ListRoles"
               },
               {
-                "permission": "iam:GetRole"
-              },
-              {
                 "permission": "iam:ListAttachedRolePolicies"
               },
               {
@@ -947,9 +998,6 @@
             "permission": "iam:ListRoles"
           },
           {
-            "permission": "iam:GetRole"
-          },
-          {
             "permission": "iam:ListAttachedRolePolicies"
           },
           {
@@ -957,6 +1005,99 @@
           }
         ]
       }
+    },
+    {
+      "resourceType": {
+        "id": "s3_bucket",
+        "displayName": "S3 Bucket",
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "s3:ListAllMyBuckets"
+              },
+              {
+                "permission": "s3:GetBucketPolicy"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "s3:ListAllMyBuckets"
+          },
+          {
+            "permission": "s3:GetBucketPolicy"
+          }
+        ]
+      },
+      "optInRequired": true
+    },
+    {
+      "resourceType": {
+        "id": "service_principal",
+        "displayName": "Service Principal",
+        "traits": [
+          "TRAIT_APP"
+        ],
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "iam:ListRoles"
+              },
+              {
+                "permission": "sts:GetCallerIdentity"
+              },
+              {
+                "permission": "organizations:ListAccounts"
+              },
+              {
+                "permission": "sts:AssumeRole"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "iam:ListRoles"
+          },
+          {
+            "permission": "sts:GetCallerIdentity"
+          },
+          {
+            "permission": "organizations:ListAccounts"
+          },
+          {
+            "permission": "sts:AssumeRole"
+          }
+        ]
+      },
+      "optInRequired": true
     },
     {
       "resourceType": {
@@ -1047,6 +1188,9 @@
                 "permission": "sso:ListInstances"
               },
               {
+                "permission": "cloudtrail:LookupEvents"
+              },
+              {
                 "permission": "identitystore:CreateUser"
               },
               {
@@ -1068,6 +1212,9 @@
           },
           {
             "permission": "sso:ListInstances"
+          },
+          {
+            "permission": "cloudtrail:LookupEvents"
           },
           {
             "permission": "identitystore:CreateUser"

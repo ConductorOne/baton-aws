@@ -119,6 +119,9 @@ type AWS struct {
 	syncResourceTags         bool
 	partition                string
 
+	// trustGrantScope says which opt-in trust principal types this sync emits.
+	trustGrantScope trustGrantScope
+
 	accountProvisioningTarget string
 }
 
@@ -374,6 +377,14 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	// callers that don't pass one) is treated the same as "no filter" -> sync everything.
 	syncIAMPolicyGrants := connectorOpts == nil || connectorOpts.WillSyncResourceType("iam_policy")
 
+	// The trust principal types are opt-in. The role skips the grants to a type
+	// when the type filter leaves the type out; see trustGrantScope for the case
+	// where the connector receives no filter.
+	trustScope := trustGrantScope{
+		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
+		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
+	}
+
 	err := field.Validate(cfg.Config, awsc)
 	if err != nil {
 		return nil, nil, err
@@ -448,6 +459,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
 
+		trustGrantScope:            trustScope,
 		willSyncOrganization:       willSyncOrganization,
 		willSyncOrganizationalUnit: willSyncOrganizationalUnit,
 	}
@@ -612,7 +624,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	l := ctxzap.Extract(ctx)
 	rs := []connectorbuilder.ResourceSyncerV2{
 		c.iamUserSyncer(),
-		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags),
+		iamRoleBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants, c.syncResourceTags).withTrustGrantScope(c.trustGrantScope),
 		iamGroupBuilder(c.iamClient, c.awsClientFactory, c.syncIAMPolicyGrants),
 		iamPolicyBuilder(c.iamClient, c.awsClientFactory, c.syncOnlyAttachedPolicies),
 		// ssoAdminClient/identityInstance are nil when SSO is disabled; the inline
@@ -657,6 +669,13 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 
 	l.Debug("creating s3BucketBuilder")
 	rs = append(rs, s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region()))
+
+	// Registered always; trustGrantScope skips grants to an unselected type.
+	scan := newTrustScanSource(c)
+	rs = append(rs,
+		servicePrincipalBuilder(scan),
+		identityProviderBuilder(scan),
+	)
 	return rs
 }
 
@@ -694,6 +713,8 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		accountIAMBuilder(nil, nil, nil, true),
 		secretBuilder(nil, nil),
 		s3BucketBuilder(nil, ""),
+		servicePrincipalBuilder(nil),
+		identityProviderBuilder(nil),
 	}
 }
 

@@ -366,7 +366,7 @@ func (s *syncer) parallelSync(
 
 		case SyncGrantExpansionOp:
 			// The ledger phase says whether this pass has entered expansion.
-			_, phase, err := s.caps.pageLedger.PendingWork(ctx, 0, 1)
+			_, phase, err := s.store.PendingWork(ctx, 0, 1)
 			if err != nil {
 				return warnings, err
 			}
@@ -380,7 +380,7 @@ func (s *syncer) parallelSync(
 				// skipped expansion never enters the phase. The phase is this
 				// event's record.
 				if !skipExpansion {
-					if err := s.caps.pageLedger.BeginExpanding(ctx); err != nil {
+					if err := s.store.BeginExpanding(ctx); err != nil {
 						return warnings, err
 					}
 				}
@@ -853,7 +853,7 @@ func (s *syncer) syncOneAction(
 ) workerResult {
 	for {
 		err := s.invokeActionPage(ctx, action, f, true, worker, attempts, transition)
-		if isWarning(ctx, err) {
+		if isActionWarning(ctx, action, err) {
 			l.Warn("skipping sync action", zap.Any("action", action), zap.Error(err))
 			s.finishActionWithWarning(ctx, action)
 			return workerResult{warning: err}
