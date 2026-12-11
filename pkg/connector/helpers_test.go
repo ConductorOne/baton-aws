@@ -443,6 +443,12 @@ func TestDetectPrincipalResource(t *testing.T) {
 	})
 }
 
+// awsAssumeRolePrincipals returns the AWS principals that the grant path uses.
+func awsAssumeRolePrincipals(policyDocument string) ([]string, error) {
+	tp, err := extractTrustPrincipalsByKind(policyDocument)
+	return tp.assumeRoleAWS, err
+}
+
 func TestExtractTrustPrincipals(t *testing.T) {
 	t.Run("should extract single user principal", func(t *testing.T) {
 		// URL-encoded: {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
@@ -451,7 +457,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest-user%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test-user"}, principals)
@@ -465,7 +471,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%5B%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest1%22%2C` +
 			`%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest2%22%5D%7D%2C%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{
@@ -481,7 +487,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test"}, principals)
@@ -494,7 +500,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test"}, principals)
@@ -505,7 +511,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`"Principal":{"AWS":"arn:aws:iam::123456789012:user/test"},` +
 			`"Action":"sts:AssumeRole","Condition":{"Bool":{"aws:MultiFactorAuthPresent":true}}}]}`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test"}, principals)
@@ -519,7 +525,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Fallowed%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/allowed"}, principals)
@@ -533,7 +539,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest2%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test2"}, principals)
@@ -546,7 +552,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Ftest-role%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:role/test-role"}, principals)
@@ -555,12 +561,12 @@ func TestExtractTrustPrincipals(t *testing.T) {
 	t.Run("should include account root principals in results", func(t *testing.T) {
 		// URL-encoded: {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
 		// "Principal":{"AWS":"arn:aws:iam::123456789012:root"},"Action":"sts:AssumeRole"}]}
-		// NOTE: extractTrustPrincipals returns ALL AWS principals, filtering happens later in detectPrincipalResource
+		// NOTE: the parser returns ALL AWS principals, filtering happens later in detectPrincipalResource
 		policyDocument := `%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C` +
 			`%22Principal%22%3A%7B%22AWS%22%3A%22arn%3Aaws%3Aiam%3A%3A123456789012%3Aroot%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:root"}, principals)
@@ -570,7 +576,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 		// URL-encoded: {"Version":"2012-10-17","Statement":[]}
 		policyDocument := `%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Empty(t, principals)
@@ -579,7 +585,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 	t.Run("should return error for invalid URL encoding", func(t *testing.T) {
 		invalidPolicy := `%ZZ`
 
-		_, err := extractTrustPrincipals(invalidPolicy)
+		_, err := awsAssumeRolePrincipals(invalidPolicy)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to decode trust policy")
@@ -589,7 +595,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 		// URL-encoded: {invalid}
 		invalidPolicy := `%7Binvalid%7D`
 
-		_, err := extractTrustPrincipals(invalidPolicy)
+		_, err := awsAssumeRolePrincipals(invalidPolicy)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to parse trust policy JSON")
@@ -603,13 +609,13 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22Service%22%3A%22lambda.amazonaws.com%22%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
 		assert.Empty(t, principals)
 	})
 
-	t.Run("should filter out empty string principals", func(t *testing.T) {
+	t.Run("should keep empty string principals for the classifier to drop", func(t *testing.T) {
 		// URL-encoded: {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
 		// "Principal":{"AWS":["arn:aws:iam::123456789012:user/test",""]},"Action":"sts:AssumeRole"}]}
 		// Has one valid ARN and one empty string
@@ -617,10 +623,10 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`%22Principal%22%3A%7B%22AWS%22%3A%5B%22arn%3Aaws%3Aiam%3A%3A123456789012%3Auser%2Ftest%22%2C%22%22%5D%7D%2C` +
 			`%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D`
 
-		principals, err := extractTrustPrincipals(policyDocument)
+		principals, err := awsAssumeRolePrincipals(policyDocument)
 
 		require.NoError(t, err)
-		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test"}, principals)
+		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test", ""}, principals)
 	})
 
 	t.Run("should preserve plus signs in principal names", func(t *testing.T) {
@@ -629,7 +635,7 @@ func TestExtractTrustPrincipals(t *testing.T) {
 			`"Action":"sts:AssumeRole"}]}`
 		encoded := url.PathEscape(policy)
 
-		principals, err := extractTrustPrincipals(encoded)
+		principals, err := awsAssumeRolePrincipals(encoded)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"arn:aws:iam::123456789012:user/test+user"}, principals)

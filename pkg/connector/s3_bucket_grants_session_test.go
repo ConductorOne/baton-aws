@@ -50,23 +50,23 @@ func (s *sessionFake) GetMany(ctx context.Context, keys []string, o ...sessions.
 	return got, nil, err
 }
 
-// countingSessionStore counts the calls that reach the store.
-type countingSessionStore struct {
+// s3CountingSessionStore counts the calls that reach the store.
+type s3CountingSessionStore struct {
 	*sessionFake
 	gets, sets int
 }
 
-func (c *countingSessionStore) Get(ctx context.Context, k string, o ...sessions.SessionStoreOption) ([]byte, bool, error) {
+func (c *s3CountingSessionStore) Get(ctx context.Context, k string, o ...sessions.SessionStoreOption) ([]byte, bool, error) {
 	c.gets++
 	return c.sessionFake.Get(ctx, k, o...)
 }
 
-func (c *countingSessionStore) GetMany(ctx context.Context, k []string, o ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
+func (c *s3CountingSessionStore) GetMany(ctx context.Context, k []string, o ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
 	c.gets++
 	return c.sessionFake.GetMany(ctx, k, o...)
 }
 
-func (c *countingSessionStore) SetMany(ctx context.Context, v map[string][]byte, o ...sessions.SessionStoreOption) error {
+func (c *s3CountingSessionStore) SetMany(ctx context.Context, v map[string][]byte, o ...sessions.SessionStoreOption) error {
 	c.sets++
 	return c.sessionFake.SetMany(ctx, v, o...)
 }
@@ -106,7 +106,7 @@ func TestS3GrantsSessionStoreHitMakesNoIAMCalls(t *testing.T) {
 }
 
 func TestS3GrantsMemoryHitSkipsSessionStore(t *testing.T) {
-	ss := &countingSessionStore{sessionFake: newSessionFake()}
+	ss := &s3CountingSessionStore{sessionFake: newSessionFake()}
 	api := fixtureIAM()
 	loader := &s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api, nil }}
 	sessionGrantsFor(t, loader, ss, "")

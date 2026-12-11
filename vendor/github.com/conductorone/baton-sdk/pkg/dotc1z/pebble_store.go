@@ -31,7 +31,6 @@ import (
 type pebbleDriver struct{}
 
 var _ c1zstore.Store = (*pebbleStore)(nil)
-var _ c1zstore.WriteHookStore = (*pebbleStore)(nil)
 var _ connectorstore.Writer = (*pebbleStore)(nil)
 
 // A promoted Engine method satisfies these while skipping markDirty;
@@ -131,8 +130,6 @@ func (pebbleDriver) OpenStore(ctx context.Context, outputFilePath string, opts S
 		payloadEncoding: encoding,
 		payloadReuse:    reuse,
 		foldDeadBytes:   foldDeadBytes,
-		syncLimit:       opts.SyncLimit,
-		skipCleanup:     opts.SkipCleanup,
 		// A writable open that ran the in-place id-index migration must
 		// save the migrated layout back into the c1z even if the caller
 		// never writes, or every subsequent open re-pays the O(rows)
@@ -217,13 +214,6 @@ type pebbleStore struct {
 	// save. Guarded by closeMu (writes happen on the compactor's
 	// single merge goroutine; the lock just pairs it with save/Close).
 	foldDeadBytes int64
-
-	// syncLimit and skipCleanup mirror StoreOptions and feed into
-	// Cleanup. The Adapter intentionally has no awareness of these
-	// — retention policy is an envelope-writer concern, not an
-	// engine-keyspace concern.
-	syncLimit   int
-	skipCleanup bool
 
 	closeMu sync.Mutex
 	closed  bool
@@ -310,6 +300,14 @@ func (m pebbleStoreSyncMeta) ClearIngestInvariantVerification(ctx context.Contex
 		return errors.New("pebble sync meta: engine SyncMeta does not implement IngestInvariantVerificationWriter")
 	}
 	return m.store.markDirty(w.ClearIngestInvariantVerification(ctx, syncID))
+}
+
+func (s *pebbleStore) MarkIngestInvariantsVerified(ctx context.Context, syncID string, verification c1zstore.IngestInvariantVerification) error {
+	return pebbleStoreSyncMeta{inner: s.engine.SyncRuns().SyncMeta(), store: s}.MarkIngestInvariantsVerified(ctx, syncID, verification)
+}
+
+func (s *pebbleStore) ClearIngestInvariantVerification(ctx context.Context, syncID string) error {
+	return pebbleStoreSyncMeta{inner: s.engine.SyncRuns().SyncMeta(), store: s}.ClearIngestInvariantVerification(ctx, syncID)
 }
 
 func (m pebbleStoreSyncMeta) RecalculateStats(ctx context.Context, syncID string) error {
@@ -500,10 +498,7 @@ func (s *pebbleStore) EndSyncWithStats(ctx context.Context, stats c1zstore.SyncS
 // Cleanup is a no-op for the Pebble v3 engine. A c1z holds exactly one
 // sync by contract — StartNewSync replaces any prior sync in place (see
 // Engine.ResetForNewSync) — so there is never stale sync data to prune.
-// The SDK retention policy (SelectSyncsToDelete, WithSyncLimit,
-// BATON_KEEP_SYNC_COUNT) applies only to the multi-sync SQLite engine;
-// those options are accepted on the Pebble store but inert. The method
-// stays to satisfy connectorstore.Writer.
+// The method stays to satisfy connectorstore.Writer.
 func (s *pebbleStore) Cleanup(ctx context.Context) error {
 	return nil
 }
@@ -845,6 +840,30 @@ func (g pebbleStoreGrants) AbortExpandedGrantLayer(ctx context.Context) error {
 		return nil
 	}
 	return fast.AbortExpandedGrantLayer(ctx)
+}
+
+func (s *pebbleStore) StoreNewExpandedGrants(ctx context.Context, grants ...*v2.Grant) error {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.StoreNewExpandedGrants(ctx, grants...)
+}
+
+func (s *pebbleStore) StoreNewExpandedGrantContributions(ctx context.Context, dest *v2.Entitlement, principals []*v3.PrincipalRef, sources []batonGrant.Sources) error {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.StoreNewExpandedGrantContributions(ctx, dest, principals, sources)
+}
+
+func (s *pebbleStore) BeginExpandedGrantLayer(ctx context.Context) (bool, error) {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.BeginExpandedGrantLayer(ctx)
+}
+
+func (s *pebbleStore) AddExpandedGrantLayerContributions(ctx context.Context, dest *v2.Entitlement, principals []*v3.PrincipalRef, sources []batonGrant.Sources) error {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.AddExpandedGrantLayerContributions(ctx, dest, principals, sources)
+}
+
+func (s *pebbleStore) FinishExpandedGrantLayer(ctx context.Context) error {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.FinishExpandedGrantLayer(ctx)
+}
+
+func (s *pebbleStore) AbortExpandedGrantLayer(ctx context.Context) error {
+	return pebbleStoreGrants{inner: s.engine.Grants(), store: s}.AbortExpandedGrantLayer(ctx)
 }
 
 func newPebbleStorePrincipalResource(ref *v3.PrincipalRef) *v2.Resource {

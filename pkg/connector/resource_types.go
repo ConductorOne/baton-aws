@@ -32,7 +32,6 @@ var (
 		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_ROLE},
 		Annotations: v1AnnotationsWithPermissions("role", capabilityPermissions(
 			"iam:ListRoles",
-			"iam:GetRole",
 			"iam:ListAttachedRolePolicies",
 			// Only called when sync-resource-tags is enabled; ListRoles returns no tags.
 			"iam:ListRoleTags",
@@ -115,6 +114,32 @@ var (
 			),
 		),
 	}
+	// resourceTypeServicePrincipal is an AWS service (for example
+	// lambda.amazonaws.com) that a role trust policy lets assume the role. It comes
+	// from the trust policy scan. The grants live on the role, so the type has no
+	// entitlements or grants of its own.
+	resourceTypeServicePrincipal = &v2.ResourceType{
+		Id:          "service_principal",
+		DisplayName: "Service Principal",
+		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_APP},
+		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
+			capabilityPermissions("iam:ListRoles", "sts:GetCallerIdentity", "organizations:ListAccounts", "sts:AssumeRole"),
+		),
+	}
+	// resourceTypeIdentityProvider is a SAML or OIDC identity provider that a role
+	// trust policy lets assume the role. It comes from the trust policy scan.
+	resourceTypeIdentityProvider = &v2.ResourceType{
+		Id:          "identity_provider",
+		DisplayName: "Identity Provider",
+		Traits:      []v2.ResourceType_Trait{v2.ResourceType_TRAIT_APP},
+		Annotations: annotations.New(
+			&v2.SkipEntitlementsAndGrants{},
+			&v2.OptInRequired{},
+			capabilityPermissions("iam:ListRoles", "sts:GetCallerIdentity", "organizations:ListAccounts", "sts:AssumeRole"),
+		),
+	}
 	resourceTypeAccountIam = &v2.ResourceType{
 		Id:          "account_iam",
 		DisplayName: "Account IAM",
@@ -142,6 +167,8 @@ var (
 				// Read
 				"identitystore:ListUsers",
 				"sso:ListInstances",
+				// Only called when sync-sso-user-last-login is enabled; the SSO user last-login event feed reads CloudTrail (pkg/connector/events_last_login.go).
+				"cloudtrail:LookupEvents",
 				// Provision
 				"identitystore:CreateUser",
 				"identitystore:DeleteUser",
