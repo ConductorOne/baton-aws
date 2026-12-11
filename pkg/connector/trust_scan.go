@@ -648,11 +648,11 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 		ids:          map[string]bool{},
 		read:         map[string]bool{},
 		name: func(accountID string) string {
-			if name := plan.Names[accountID]; name != "" {
-				return name
-			}
-			name, _ := getCachedAccountName(ctx, ss, accountID)
-			return name
+			// Only the ListAccounts names are used. The session cache is
+			// written by other resource types in no fixed order, so reading it
+			// here would make the name differ between syncs. An empty name
+			// makes the display name use the account ID.
+			return plan.Names[accountID]
 		},
 	}
 	// Each account is decided once, even when many providers and principals

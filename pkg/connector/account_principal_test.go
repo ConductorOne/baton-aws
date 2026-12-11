@@ -249,6 +249,29 @@ func TestScanAccountPrincipalsSingleAccountMode(t *testing.T) {
 	assert.False(t, m[rootARN(testPeerAcct)].synced)
 }
 
+// The display name of the own account does not depend on the session cache, so
+// it does not depend on the order of the resource types.
+func TestScanAccountPrincipalsNameIgnoresSessionCache(t *testing.T) {
+	for _, alias := range []string{"", "my-alias"} {
+		t.Run("alias="+alias, func(t *testing.T) {
+			clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", rootARN(testRoleAcct), testPeerAcct))}
+			h := newScanHarness(testRoleAcct, false, false, nil, clients)
+			h.src.orgs = &namedOrgs{}
+			h.src.needOwnAccount = true
+			if alias != "" {
+				setCachedAccountName(context.Background(), h.ss, testRoleAcct, alias)
+				setCachedAccountName(context.Background(), h.ss, testPeerAcct, "peer-alias")
+			}
+			m, _ := principalsByID(h.drive(t, "s1"))
+			own := m[rootARN(testRoleAcct)]
+			assert.Empty(t, own.name, "no ListAccounts name: the display name falls back to the ID")
+			assert.Equal(t, testRoleAcct+" (root)", accountPrincipalDisplayName(own.name, own.accountID, own.synced))
+			peer := m[rootARN(testPeerAcct)]
+			assert.Equal(t, testPeerAcct+" (external)", accountPrincipalDisplayName(peer.name, peer.accountID, peer.synced))
+		})
+	}
+}
+
 func TestScanAccountPrincipalsUnreachableAccountIsExternal(t *testing.T) {
 	clients := map[string]*fakeListRoles{testRoleAcct: onePage(rootDoc(t, "sts:AssumeRole", rootARN(testPeerAcct)))}
 	h := newScanHarness(testRoleAcct, true, true, nil, clients)
