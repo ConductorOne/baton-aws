@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	awsIam "github.com/aws/aws-sdk-go-v2/service/iam"
 	awsOrgs "github.com/aws/aws-sdk-go-v2/service/organizations"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	awsSsoAdminTypes "github.com/aws/aws-sdk-go-v2/service/ssoadmin/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	stsTypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
@@ -95,6 +96,8 @@ func newTestFactoryWithConfig(t *testing.T, stsClient stscreds.AssumeRoleAPIClie
 		baseClient:   http.DefaultClient,
 		iamClientMap: make(map[string]*awsIam.Client),
 		orgClientMap: make(map[string]*awsOrgs.Client),
+		configMap:    make(map[string]awsSdk.Config),
+		s3ClientMap:  make(map[s3ClientKey]*s3.Client),
 		stsClientFn: func(ctx context.Context) (stscreds.AssumeRoleAPIClient, error) {
 			return stsClient, nil
 		},

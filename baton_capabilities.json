@@ -1008,6 +1008,45 @@
     },
     {
       "resourceType": {
+        "id": "s3_bucket",
+        "displayName": "S3 Bucket",
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
+          },
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.CapabilityPermissions",
+            "permissions": [
+              {
+                "permission": "s3:ListAllMyBuckets"
+              },
+              {
+                "permission": "s3:GetBucketPolicy"
+              }
+            ]
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC"
+      ],
+      "permissions": {
+        "permissions": [
+          {
+            "permission": "s3:ListAllMyBuckets"
+          },
+          {
+            "permission": "s3:GetBucketPolicy"
+          }
+        ]
+      },
+      "optInRequired": true
+    },
+    {
+      "resourceType": {
         "id": "service_principal",
         "displayName": "Service Principal",
         "traits": [

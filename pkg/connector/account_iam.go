@@ -55,14 +55,9 @@ func (o *accountIAMResourceType) List(ctx context.Context, _ *v2.ResourceId, opt
 		return nil, nil, fmt.Errorf("baton-aws: listAccounts failed: %w", err)
 	}
 
-	stsClient, err := o.aws.getSTSClient(ctx)
+	identity, err := o.aws.callerIdentity(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
-	}
-
-	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil {
-		return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
+		return nil, nil, err
 	}
 
 	rv := make([]*v2.Resource, 0)
@@ -190,6 +185,16 @@ func (o *accountIAMResourceType) parseAssumeRole(
 				ResourceTypeId: resourceTypeSecret.Id,
 			})
 		}
+		// Every assumable member account is announced as an S3 parent, without
+		// first checking that the role may list buckets. A denied listing then
+		// fails the sync and C1 keeps its prior state; skipping the account
+		// instead would make every bucket it synced before read as deleted.
+		// Always announced: the syncer drops the child when s3_bucket isn't in
+		// the run's effective list, which in service mode comes from C1, not
+		// ConnectorOpts.
+		childResourceTypes = append(childResourceTypes, &v2.ChildResourceType{
+			ResourceTypeId: resourceTypeS3Bucket.Id,
+		})
 		return childResourceTypes, nil
 	}
 

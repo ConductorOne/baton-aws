@@ -88,6 +88,9 @@ type AWS struct {
 	_callingConfig          map[string]awsSdk.Config
 	_callingConfigError     map[string]error
 
+	_callerIdentityMtx sync.Mutex
+	_callerIdentity    *sts.GetCallerIdentityOutput
+
 	_identityInstancesCacheMtx sync.Mutex
 	_identityInstancesCacheErr error
 	_identityInstancesCache    []*awsSsoAdminTypes.InstanceMetadata
@@ -114,6 +117,7 @@ type AWS struct {
 	syncOnlyAttachedPolicies bool
 	syncIAMPolicyGrants      bool
 	syncResourceTags         bool
+	partition                string
 
 	// trustGrantScope says which opt-in trust principal types this sync emits.
 	trustGrantScope trustGrantScope
@@ -135,6 +139,30 @@ func (o *AWS) getIAMClient(ctx context.Context) (*iam.Client, error) {
 		return nil, err
 	}
 	return iam.NewFromConfig(callingConfig), nil
+}
+
+// callerIdentity returns the connector's own identity, resolved once per process:
+// the calling role does not change while the connector runs. A failure is not
+// cached. Metadata deliberately calls STS itself, to validate the credentials.
+func (o *AWS) callerIdentity(ctx context.Context) (*sts.GetCallerIdentityOutput, error) {
+	o._callerIdentityMtx.Lock()
+	defer o._callerIdentityMtx.Unlock()
+	if o._callerIdentity != nil {
+		return o._callerIdentity, nil
+	}
+	stsClient, err := o.getSTSClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("baton-aws: getSTSClient failed: %w", err)
+	}
+	identity, err := stsClient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return nil, wrapAWSError(fmt.Errorf("baton-aws: sts.GetCallerIdentity failed: %w", err))
+	}
+	if awsSdk.ToString(identity.Account) == "" {
+		return nil, fmt.Errorf("baton-aws: sts.GetCallerIdentity returned no account id")
+	}
+	o._callerIdentity = identity
+	return identity, nil
 }
 
 func (o *AWS) getSTSClient(ctx context.Context) (*sts.Client, error) {
@@ -427,6 +455,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		syncOnlyAttachedPolicies: config.SyncOnlyAttachedPolicies,
 		syncIAMPolicyGrants:      syncIAMPolicyGrants,
 		syncResourceTags:         config.SyncResourceTags,
+		partition:                config.partition(),
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
 
@@ -638,6 +667,9 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 		rs = append(rs, secretBuilder(c.iamClient, c.awsClientFactory))
 	}
 
+	l.Debug("creating s3BucketBuilder")
+	rs = append(rs, s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region()))
+
 	// Registered always; trustGrantScope skips grants to an unselected type.
 	scan := newTrustScanSource(c)
 	rs = append(rs,
@@ -680,6 +712,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true),
 		secretBuilder(nil, nil),
+		s3BucketBuilder(nil, ""),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
 	}
