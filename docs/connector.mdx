@@ -207,7 +207,7 @@ The connector reads the trust policy of each IAM role and syncs the principals t
   - An account that the connector skips because it cannot assume into it: `<name> (external)` with no parent.
   - An account outside the organization: `<account ID> (external)`.
 
-In C1, account principals appear as service (system) accounts. They show in the orphaned accounts list, because no identity owns them.
+In C1, account principals appear as system accounts with no owner. They show in the orphaned accounts list, because no identity owns them.
 
 The setup policies below include the permissions these types need. In Organizations mode, account principals also read account names with `organizations:ListAccounts`. If that call fails, the sync of the three types fails. Each grant is an assignment of the role. A service principal is one resource, even when roles in many accounts trust it. An account that the connector cannot assume into is skipped, as for the account and role types.
 
