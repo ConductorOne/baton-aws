@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3Types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
@@ -39,6 +41,9 @@ const (
 	s3BucketRegionProfileField         = "aws_region"
 	s3BucketPolicyStatusProfileField   = "bucket_policy_status"
 	s3BucketPolicyDocumentProfileField = "policy_document"
+	// s3BucketAnyPrincipalWriteProfileField is only set when sync-s3-bucket-grants
+	// is on, as the string "true" or "false" so campaigns can filter on it.
+	s3BucketAnyPrincipalWriteProfileField = "bucket_policy_allows_any_principal_write"
 
 	// bucket_policy_status separates "this bucket has no policy" from "the
 	// connector could not read the policy", which would otherwise both arrive as a
@@ -92,6 +97,21 @@ type s3BucketResourceType struct {
 	resourceType  *v2.ResourceType
 	clients       s3ClientProvider
 	defaultRegion string
+
+	// writeEntitlement is set when the static write entitlement is declared.
+	writeEntitlement bool
+	// grants is set when sync-s3-bucket-grants is on; see s3_bucket_grants.go.
+	grants *s3GrantsLoader
+}
+
+// s3BucketPageState is the List page token state: the ListBuckets continuation
+// token plus the account's running policy counts. The counts travel in the token
+// rather than process memory because, in Lambda mode, consecutive pages can run
+// in different invocations.
+type s3BucketPageState struct {
+	Token       string `json:"token,omitempty"`
+	Total       int    `json:"total,omitempty"`
+	Unavailable int    `json:"unavailable,omitempty"`
 }
 
 func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
@@ -110,12 +130,13 @@ func (o *s3BucketResourceType) ResourceType(_ context.Context) *v2.ResourceType 
 // account when parentId is nil, otherwise the member account it names.
 // Directory buckets (S3 Express One Zone) are a separate API and not synced.
 func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId, opts resourceSdk.SyncOpAttrs) ([]*v2.Resource, *resourceSdk.SyncOpResults, error) {
-	bag := &pagination.Bag{}
+	bag := &pagination.GenBag[s3BucketPageState]{}
 	if err := bag.Unmarshal(opts.PageToken.Token); err != nil {
 		return nil, nil, err
 	}
-	if bag.Current() == nil {
-		bag.Push(pagination.PageState{ResourceTypeID: resourceTypeS3Bucket.Id})
+	state := s3BucketPageState{}
+	if cur := bag.Current(); cur != nil {
+		state = *cur
 	}
 
 	// Role chaining cannot cross partitions, so member accounts share the
@@ -144,8 +165,8 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 	}
 
 	input := &s3.ListBucketsInput{MaxBuckets: awsSdk.Int32(s3BucketsPageSize)}
-	if token := bag.PageToken(); token != "" {
-		input.ContinuationToken = awsSdk.String(token)
+	if state.Token != "" {
+		input.ContinuationToken = awsSdk.String(state.Token)
 	}
 
 	// A listing failure fails the page rather than being skipped: a completed
@@ -168,16 +189,22 @@ func (o *s3BucketResourceType) List(ctx context.Context, parentId *v2.ResourceId
 		buckets = append(buckets, bucket)
 	}
 
-	rv, err := o.bucketResources(ctx, scope, buckets)
+	rv, unavailable, err := o.bucketResources(ctx, scope, buckets)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	state.Total += len(rv)
+	state.Unavailable += unavailable
 	next := awsSdk.ToString(resp.ContinuationToken)
 	if next == "" {
+		logAllPolicyUnavailable(ctx, accountID, state)
 		return rv, nil, nil
 	}
-	token, err := bag.NextToken(next)
+	state.Token = next
+	bag.Pop()
+	bag.Push(state)
+	token, err := bag.Marshal()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -192,7 +219,7 @@ func (o *s3BucketResourceType) bucketResources(
 	ctx context.Context,
 	scope bucketScope,
 	buckets []s3Types.Bucket,
-) ([]*v2.Resource, error) {
+) ([]*v2.Resource, int, error) {
 	// errgroup cancels the remaining reads on the first failure and returns that
 	// failure, not the cancellations it caused.
 	g, readCtx := errgroup.WithContext(ctx)
@@ -223,10 +250,10 @@ func (o *s3BucketResourceType) bucketResources(
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	rv := make([]*v2.Resource, 0, len(results))
@@ -240,16 +267,21 @@ func (o *s3BucketResourceType) bucketResources(
 			unavailable++
 		}
 	}
-	// A role missing s3:GetBucketPolicy looks, bucket by bucket, exactly like
-	// buckets that deny reading their policy. When a whole page is unreadable,
-	// say so once so the missing permission can be diagnosed.
-	if len(rv) > 0 && unavailable == len(rv) {
-		ctxzap.Extract(ctx).Info("baton-aws: no bucket policy on this page could be read; if no bucket denies reading its policy, check s3:GetBucketPolicy on the connector role",
-			zap.String("account_id", scope.accountID),
-			zap.Int("buckets", len(rv)),
+	return rv, unavailable, nil
+}
+
+// logAllPolicyUnavailable runs on an account's last page with the counts carried
+// across its pages, and logs once when every one of its buckets was unavailable.
+// A role missing s3:GetBucketPolicy looks, bucket by bucket, exactly like buckets
+// that deny reading their policy, so this is the only hint that the permission is
+// missing. Info, not Warn: it can be legitimate.
+func logAllPolicyUnavailable(ctx context.Context, accountID string, state s3BucketPageState) {
+	if state.Total > 0 && state.Unavailable == state.Total {
+		ctxzap.Extract(ctx).Info("baton-aws: no bucket policy in this account could be read (every bucket is unavailable); s3:GetBucketPolicy is likely missing on the role for this account",
+			zap.String("account_id", accountID),
+			zap.Int("buckets", state.Total),
 		)
 	}
-	return rv, nil
 }
 
 // bucketPolicyResult is what reading one bucket's policy produced.
@@ -270,7 +302,7 @@ type bucketPolicyResult struct {
 //   - AccessDenied: an explicit deny in the bucket policy, an SCP or a VPC
 //     endpoint policy can block s3:GetBucketPolicy even for an administrator.
 //     A role missing s3:GetBucketPolicy altogether also lands here, for every
-//     bucket; bucketResources logs once for each page that is entirely unavailable.
+//     bucket; List logs once for an account whose buckets are all unavailable.
 //   - MethodNotAllowed: S3's answer when the caller is not in the owner account.
 //   - NoSuchBucket: deleted since it was listed; it is left out of the page.
 //
@@ -352,6 +384,22 @@ func (o *s3BucketResourceType) bucketResource(
 	if policy.document != "" {
 		profile[s3BucketPolicyDocumentProfileField] = policy.document
 	}
+	if o.grants != nil {
+		switch policy.status {
+		case s3BucketPolicyStatusNone:
+			profile[s3BucketAnyPrincipalWriteProfileField] = "false"
+		case s3BucketPolicyStatusPresent:
+			doc, err := awspolicy.ParseDocument(policy.document)
+			if err != nil {
+				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
+			}
+			anyWrite, err := awspolicy.AnyPrincipalCanWrite(doc, scope.partition, name)
+			if err != nil {
+				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
+			}
+			profile[s3BucketAnyPrincipalWriteProfileField] = strconv.FormatBool(anyWrite)
+		}
+	}
 
 	opts := []resourceSdk.ResourceOption{
 		resourceSdk.WithResourceProfile(profile),
@@ -424,8 +472,8 @@ func (o *s3BucketResourceType) Entitlements(_ context.Context, _ *v2.Resource, _
 	return nil, nil, nil
 }
 
-func (o *s3BucketResourceType) Grants(_ context.Context, _ *v2.Resource, _ resourceSdk.SyncOpAttrs) ([]*v2.Grant, *resourceSdk.SyncOpResults, error) {
-	return nil, nil, nil
+func (o *s3BucketResourceType) Grants(ctx context.Context, resource *v2.Resource, opts resourceSdk.SyncOpAttrs) ([]*v2.Grant, *resourceSdk.SyncOpResults, error) {
+	return o.bucketGrants(ctx, resource, opts)
 }
 
 // S3 models few of its errors as types (NoSuchBucketPolicy is not one), so these
