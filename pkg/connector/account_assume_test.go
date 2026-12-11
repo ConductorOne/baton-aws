@@ -244,6 +244,28 @@ func TestStoreAccountAssumeKeepsStoredDecision(t *testing.T) {
 	assert.Equal(t, assumeSkip, d, "a nil store returns the decision as given")
 }
 
+// The account principal path reads the same decision: a stored skip gives an
+// external account principal with no assume call, a stored ok gives a synced one.
+func TestAccountAssumeAccountPrincipalFollowsStoredDecision(t *testing.T) {
+	peerRoot := "arn:aws:iam::" + testPeerAcct + ":root"
+	doc := trustDoc(t, allowStmt("sts:AssumeRole", map[string]any{"AWS": []string{peerRoot}}))
+	for decision, wantSynced := range map[string]bool{assumeSkip: false, assumeOK: true} {
+		t.Run(decision, func(t *testing.T) {
+			h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct},
+				map[string]*fakeListRoles{testRoleAcct: onePage(doc), testPeerAcct: onePage()})
+			h.assumeErr[testPeerAcct] = stsAccessDenied()
+			require.NoError(t, session.SetJSON(context.Background(), h.ss, accountAssumeKey(testPeerAcct), decision))
+
+			res, _, err := h.src.scanPage(context.Background(), h.ss, "")
+			require.NoError(t, err)
+			require.Len(t, res.accountPrincipals, 1)
+			assert.Equal(t, wantSynced, res.accountPrincipals[0].synced)
+			assert.Zero(t, h.assumed[testPeerAcct])
+			assert.Equal(t, decision, storedDecision(t, h.ss, testPeerAcct))
+		})
+	}
+}
+
 // racingStore stores an ok decision right after the first read of the key, as
 // if another caller decided between the read and the write.
 type racingStore struct {

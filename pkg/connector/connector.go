@@ -355,6 +355,7 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 	trustScope := trustGrantScope{
 		servicePrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeServicePrincipal.Id),
 		identityProviders: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeIdentityProvider.Id),
+		accountPrincipals: connectorOpts == nil || connectorOpts.WillSyncResourceType(resourceTypeAccountPrincipal.Id),
 	}
 
 	err := field.Validate(cfg.Config, awsc)
@@ -643,6 +644,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	rs = append(rs,
 		servicePrincipalBuilder(scan),
 		identityProviderBuilder(scan),
+		accountPrincipalBuilder(scan),
 	)
 	return rs
 }
@@ -682,6 +684,7 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		secretBuilder(nil, nil),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
+		accountPrincipalBuilder(nil),
 	}
 }
 
