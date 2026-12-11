@@ -324,7 +324,7 @@ func (c *orgAccountNameCache) lookup(
 // ceiling in the low thousands even when raised, is a few hundred kilobytes at
 // worst — small enough that paying for it once beats resolving names a page at a
 // time and re-entering this code on every cache miss.
-func listOrgAccountNames(ctx context.Context, orgClient orgsAPI) (map[string]string, error) {
+func listOrgAccountNames(ctx context.Context, orgClient awsOrgs.ListAccountsAPIClient) (map[string]string, error) {
 	names := make(map[string]string)
 	paginator := awsOrgs.NewListAccountsPaginator(orgClient, &awsOrgs.ListAccountsInput{})
 	for paginator.HasMorePages() {

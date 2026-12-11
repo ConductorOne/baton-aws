@@ -98,9 +98,7 @@ func (a *trustAccumulator) add(doc, rolePartition string) error {
 	// Only principals that can use sts:AssumeRole count.
 	for _, v := range tp.assumeRoleAWS {
 		if ref, ok := accountPrincipalID(v, rolePartition); ok {
-			if _, seen := a.accountPrincipals[ref.id]; !seen {
-				a.accountPrincipals[ref.id] = ref
-			}
+			a.accountPrincipals[ref.id] = ref
 		}
 	}
 	return nil
@@ -285,20 +283,23 @@ func (s *trustScanSource) buildPlan(ctx context.Context, ss sessions.SessionStor
 // listAccountNames reads ListAccounts into plan.Names. It calls onAccount, when
 // not nil, with the ID of each account.
 func (s *trustScanSource) listAccountNames(ctx context.Context, plan *trustScanPlan, onAccount func(id string)) error {
-	paginator := awsOrgs.NewListAccountsPaginator(s.orgs, &awsOrgs.ListAccountsInput{})
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
+	names, err := listOrgAccountNames(ctx, s.orgs)
+	if err != nil {
+		return wrapAWSError(fmt.Errorf("baton-aws: trust scan: %w", err))
+	}
+	// Map order is random, so sort the IDs. The callback order then stays the
+	// order of the ID, as in the plan.
+	ids := make([]string, 0, len(names))
+	for id := range names {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if name := names[id]; name != "" {
+			plan.Names[id] = name
 		}
-		for _, account := range page.Accounts {
-			id := awsSdk.ToString(account.Id)
-			if name := awsSdk.ToString(account.Name); id != "" && name != "" {
-				plan.Names[id] = name
-			}
-			if id != "" && onAccount != nil {
-				onAccount(id)
-			}
+		if onAccount != nil {
+			onAccount(id)
 		}
 	}
 	return nil
@@ -471,7 +472,6 @@ type storedScanPage struct {
 type storedAccount struct {
 	ID         string `json:"id"`
 	AccountID  string `json:"account_id"`
-	Partition  string `json:"partition"`
 	ParentType string `json:"parent_type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Synced     bool   `json:"synced,omitempty"`
@@ -508,7 +508,7 @@ func newStoredScanPage(r scanResult, next string) storedScanPage {
 		out.Providers = append(out.Providers, sp)
 	}
 	for _, a := range r.accountPrincipals {
-		sa := storedAccount{ID: a.id, AccountID: a.accountID, Partition: a.partition, Name: a.name, Synced: a.synced}
+		sa := storedAccount{ID: a.id, AccountID: a.accountID, Name: a.name, Synced: a.synced}
 		if a.parentType != nil {
 			sa.ParentType = a.parentType.GetId()
 		}
@@ -525,7 +525,7 @@ func (p storedScanPage) result() (scanResult, error) {
 			return scanResult{}, err
 		}
 		rv.accountPrincipals = append(rv.accountPrincipals, scannedAccountPrincipal{
-			accountPrincipalRef: accountPrincipalRef{id: sa.ID, accountID: sa.AccountID, partition: sa.Partition},
+			accountPrincipalRef: accountPrincipalRef{id: sa.ID, accountID: sa.AccountID},
 			parentType:          rt,
 			name:                sa.Name,
 			synced:              sa.Synced,

@@ -143,12 +143,11 @@ func classifyServiceAndProviders(tp trustPrincipals) ([]serviceRef, []providerRe
 }
 
 // accountPrincipalRef is an account root principal that a trust policy names.
-// id is the resource ID, accountID is the 12-digit account, and partition is
-// the partition of the ID.
+// id is the resource ID, which holds the partition, and accountID is the
+// 12-digit account.
 type accountPrincipalRef struct {
 	id        string
 	accountID string
-	partition string
 }
 
 // accountRootID builds the root ARN of an account.
@@ -194,7 +193,7 @@ func accountPrincipalID(value, rolePartition string) (accountPrincipalRef, bool)
 		if rolePartition == "" {
 			rolePartition = awsPartition
 		}
-		return accountPrincipalRef{id: accountRootID(rolePartition, value), accountID: value, partition: rolePartition}, true
+		return accountPrincipalRef{id: accountRootID(rolePartition, value), accountID: value}, true
 	}
 	if !strings.HasPrefix(value, "arn:") {
 		return accountPrincipalRef{}, false
@@ -204,5 +203,5 @@ func accountPrincipalID(value, rolePartition string) (accountPrincipalRef, bool)
 		parsed.Resource != "root" || parsed.Partition == "" || !isAccountID(parsed.AccountID) {
 		return accountPrincipalRef{}, false
 	}
-	return accountPrincipalRef{id: accountRootID(parsed.Partition, parsed.AccountID), accountID: parsed.AccountID, partition: parsed.Partition}, true
+	return accountPrincipalRef{id: accountRootID(parsed.Partition, parsed.AccountID), accountID: parsed.AccountID}, true
 }

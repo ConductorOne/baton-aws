@@ -10,9 +10,10 @@ import (
 
 // accountPrincipalResourceType lists the AWS accounts that role trust policies
 // name as :root or as a bare account ID. It emits a resource only for an account
-// that a trust policy names, not one for each account of the sync. It reads no
-// account through the API, so it needs no new permission. The grants to the roles
-// live on the role resource type.
+// that a trust policy names, not one for each account of the sync. It calls
+// sts:GetCallerIdentity and, in Organizations mode, organizations:ListAccounts.
+// Both are in the setup policies, so it needs no new permission. The grants to
+// the roles live on the role resource type.
 type accountPrincipalResourceType struct {
 	resourceType *v2.ResourceType
 	scan         *trustScanSource

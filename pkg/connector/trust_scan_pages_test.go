@@ -666,9 +666,9 @@ func TestTrustScanPageRoundTrip(t *testing.T) {
 		},
 	}
 	in.accountPrincipals = []scannedAccountPrincipal{
-		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::222222222222:root", accountID: testPeerAcct, partition: "aws"},
+		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::222222222222:root", accountID: testPeerAcct},
 			parentType: resourceTypeAccount, name: "peer", synced: true},
-		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::333333333333:root", accountID: "333333333333", partition: "aws"}},
+		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::333333333333:root", accountID: "333333333333"}},
 	}
 	data, err := json.Marshal(newStoredScanPage(in, "next"))
 	require.NoError(t, err)

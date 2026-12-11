@@ -27,7 +27,7 @@ If you're setting up AWS with C1 for the first time, you're in the right place.
 | Permission Set / Permission Set Assignment (Sparse ACLs)\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\* |
 | Service principals (from role trust policies)\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Identity providers, SAML and OIDC (from role trust policies)\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
-| Account principals, account `:root` (from role trust policies)\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
+| Account principals, account `:root` or a bare account ID (from role trust policies)\*\*\* | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | IAM managed policies | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\*\*\*\* |
 | Inline policies | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/>\*\*\*\* |
 
@@ -200,11 +200,16 @@ The connector reads the trust policy of each IAM role and syncs the principals t
 
 - **Service principals** — AWS services such as `lambda.amazonaws.com`. A service principal gets a grant to the role only when the trust policy allows `sts:AssumeRole`.
 - **Identity providers** — SAML and OIDC providers that the trust policy names. A SAML provider gets a grant only with `sts:AssumeRoleWithSAML`. An OIDC provider, by ARN or by bare name such as `cognito-identity.amazonaws.com`, gets a grant only with `sts:AssumeRoleWithWebIdentity`. Each provider carries its kind (`saml` or `oidc`). With AWS Organizations support enabled, a provider ARN has its account as its parent when the connector reads the roles of that account. Every other provider, including a bare name, has no parent.
-- **Account principals** — an AWS account that the trust policy names as `arn:aws:iam::<account>:root` or as a bare 12-digit account ID. The two forms of one account give one account principal, with the ID `arn:<partition>:iam::<account>:root`. A bare ID takes the partition of the role. An account principal gets a grant only when the trust policy allows `sts:AssumeRole`. The connector creates an account principal only for an account that a trust policy names, not one for each synced account. When the connector syncs the account, the account principal is a child of the account and its name is `<account name> (root)`, or `<account ID> (root)` when ListAccounts gives no name. The name never comes from the account alias. An account that the connector does not sync (an external account) has no parent and the name `<account name> (external)`, or `<account ID> (external)` when no name is known. Role and user ARNs are not changed by this type.
+- **Account principals** — an AWS account that the trust policy names as `arn:aws:iam::<account>:root` or as a bare 12-digit account ID. The two forms of one account give one account principal, with the ID `arn:<partition>:iam::<account>:root`. A bare ID takes the partition of the role. An account principal gets a grant only when the trust policy allows `sts:AssumeRole`. The connector creates an account principal only for an account that a trust policy names, not one for each synced account. The name shows whether the scan read the roles of the account: `<name> (root)` means it did, and `<name> (external)` means it did not. The name is `<account ID>` in place of `<name>` when ListAccounts gives no name, and it never comes from the account alias. Only an account that the scan read has a parent. The cases are:
+  - Single-account mode: the own account is `<account ID> (root)` with no parent. Other accounts are `<account ID> (external)`.
+  - Organizations with cross-account IAM: an account that the connector reads has the account as its parent and the name `<name> (root)`.
+  - Organizations without cross-account IAM: the connector reads only its own account. Other members of the organization are `<name> (external)` with no parent, although they are synced as account resources.
+  - An account that the connector skips because it cannot assume into it: `<name> (external)` with no parent.
+  - An account outside the organization: `<account ID> (external)`.
 
-In ConductorOne, account principals appear as service (system) accounts. They show in the orphaned accounts list, because no identity owns them.
+In C1, account principals appear as service (system) accounts. They show in the orphaned accounts list, because no identity owns them.
 
-The setup policies below include the permissions these types need. Each grant is an assignment of the role. A service principal is one resource, even when roles in many accounts trust it. An account that the connector cannot assume into is skipped, as for the account and role types.
+The setup policies below include the permissions these types need. In Organizations mode, account principals also read account names with `organizations:ListAccounts`. If that call fails, the sync of the three types fails. Each grant is an assignment of the role. A service principal is one resource, even when roles in many accounts trust it. An account that the connector cannot assume into is skipped, as for the account and role types.
 
 The three types are opt-in. Each type syncs, with its role grants, only when it is enabled.
 
@@ -224,7 +229,7 @@ An IAM user name is only unique within its own AWS account, so two accounts can 
 
 When a sync covers more than one account, C1 also qualifies the user's display name with its account, as `admin (Production)`. That happens when Organizations support is enabled — and, if Identity Center is enabled alongside it, when **Cross-account IAM** is also on, since that combination otherwise syncs IAM users from the connector's own account only. Any sync that covers a single account leaves display names unqualified. Newly provisioned IAM users are labeled the same way as synced ones.
 
-The connector reads account names from `organizations:ListAccounts` when Organizations support is enabled, and otherwise from `iam:ListAccountAliases`. Neither is required: an account whose name cannot be read falls back to its ID, as `admin (123456789012)`, and the sync succeeds either way.
+The connector reads account names from `organizations:ListAccounts` when Organizations support is enabled, and otherwise from `iam:ListAccountAliases`. Neither is required: an account whose name cannot be read falls back to its ID, as `admin (123456789012)`, and the sync of IAM users succeeds either way. Account principals in Organizations mode are an exception: they read account names with `organizations:ListAccounts`, and a failure of that call fails the sync of the three trust types.
 
 ## IAM user last login and access key activity
 
