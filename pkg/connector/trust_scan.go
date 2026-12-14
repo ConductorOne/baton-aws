@@ -21,18 +21,33 @@ import (
 )
 
 // accountParents says which account resource the sync emits, so the scan can
-// set the parent of an ARN-form identity provider. resourceType is nil when the
-// sync emits no account resources (single-account mode). ids holds the
-// accounts that have an account resource and whose roles the scan read.
+// set the parent of an ARN-form identity provider or an account principal.
+// resourceType is nil when the sync emits no account resources. ids holds the
+// accounts that have an account resource and whose roles the scan read. read
+// holds the accounts whose roles the scan read. name gives the known name of an
+// account, or an empty string. Both read and name can be nil.
 type accountParents struct {
 	resourceType *v2.ResourceType
 	ids          map[string]bool
+	read         map[string]bool
+	name         func(accountID string) string
 }
 
 // scanResult holds the distinct principals that the trust policies name.
 type scanResult struct {
-	services  []serviceRef
-	providers []scannedProvider
+	services          []serviceRef
+	providers         []scannedProvider
+	accountPrincipals []scannedAccountPrincipal
+}
+
+// scannedAccountPrincipal is an account root principal with the data that the
+// resource needs. parentType is nil when the account has no account resource.
+// synced says whether the scan reads the roles of the account.
+type scannedAccountPrincipal struct {
+	accountPrincipalRef
+	parentType *v2.ResourceType
+	name       string
+	synced     bool
 }
 
 // scannedProvider is an identity provider with the account that is its parent.
@@ -47,20 +62,24 @@ type scannedProvider struct {
 // policy documents, one document at a time, so the scan does not keep every
 // document in memory.
 type trustAccumulator struct {
-	services  map[string]serviceRef
-	providers map[string]providerRef
+	services          map[string]serviceRef
+	providers         map[string]providerRef
+	accountPrincipals map[string]accountPrincipalRef
 }
 
 func newTrustAccumulator() *trustAccumulator {
 	return &trustAccumulator{
-		services:  map[string]serviceRef{},
-		providers: map[string]providerRef{},
+		services:          map[string]serviceRef{},
+		providers:         map[string]providerRef{},
+		accountPrincipals: map[string]accountPrincipalRef{},
 	}
 }
 
-// add reads one trust policy document. A service name and a bare provider name
+// add reads one trust policy document of a role. rolePartition is the partition
+// of the role ARN, which a bare account ID takes, so the root form and the bare
+// form of one account give one principal. A service name and a bare provider name
 // are lower case, so the display name does not depend on the page order.
-func (a *trustAccumulator) add(doc string) error {
+func (a *trustAccumulator) add(doc, rolePartition string) error {
 	tp, err := extractTrustPrincipalsByKind(doc)
 	if err != nil {
 		return err
@@ -74,6 +93,12 @@ func (a *trustAccumulator) add(doc string) error {
 	for _, p := range providers {
 		if _, ok := a.providers[p.id]; !ok {
 			a.providers[p.id] = p
+		}
+	}
+	// Only principals that can use sts:AssumeRole count.
+	for _, v := range tp.assumeRoleAWS {
+		if ref, ok := accountPrincipalID(v, rolePartition); ok {
+			a.accountPrincipals[ref.id] = ref
 		}
 	}
 	return nil
@@ -95,6 +120,20 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 		rv.providers = append(rv.providers, sp)
 	}
 	sort.Slice(rv.providers, func(i, j int) bool { return rv.providers[i].id < rv.providers[j].id })
+	for _, ref := range a.accountPrincipals {
+		sp := scannedAccountPrincipal{
+			accountPrincipalRef: ref,
+			synced:              parents.read[ref.accountID],
+		}
+		if parents.resourceType != nil && parents.ids[ref.accountID] {
+			sp.parentType = parents.resourceType
+		}
+		if parents.name != nil {
+			sp.name = parents.name(ref.accountID)
+		}
+		rv.accountPrincipals = append(rv.accountPrincipals, sp)
+	}
+	sort.Slice(rv.accountPrincipals, func(i, j int) bool { return rv.accountPrincipals[i].id < rv.accountPrincipals[j].id })
 	return rv
 }
 
@@ -111,6 +150,9 @@ func (a *trustAccumulator) result(parents accountParents) scanResult {
 type trustScanSource struct {
 	crossAccount bool
 	orgsEnabled  bool
+	// needOwnAccount makes the plan read the caller account even without
+	// Organizations, so account principals can tell the own account from another.
+	needOwnAccount bool
 
 	ownIAM        iam.ListRolesAPIClient
 	orgs          awsOrgs.ListAccountsAPIClient
@@ -125,10 +167,11 @@ const (
 
 func newTrustScanSource(c *AWS) *trustScanSource {
 	return &trustScanSource{
-		crossAccount: c.shouldSyncCrossAccountIAM(),
-		orgsEnabled:  c.orgsEnabled,
-		ownIAM:       c.iamClient,
-		orgs:         c.orgClient,
+		crossAccount:   c.shouldSyncCrossAccountIAM(),
+		orgsEnabled:    c.orgsEnabled,
+		needOwnAccount: c.trustGrantScope.accountPrincipals,
+		ownIAM:         c.iamClient,
+		orgs:           c.orgClient,
 		callerAccount: func(ctx context.Context) (string, error) {
 			stsClient, err := c.getSTSClient(ctx)
 			if err != nil {
@@ -154,16 +197,27 @@ type trustScanPlan struct {
 	OwnID      string   `json:"own_id"`
 	Others     []string `json:"others,omitempty"`
 	ParentType string   `json:"parent_type,omitempty"`
+	// Names holds the account names that ListAccounts returned.
+	Names map[string]string `json:"names,omitempty"`
 }
 
 func (p *trustScanPlan) parentResourceType() *v2.ResourceType {
-	switch p.ParentType {
+	rt, _ := parentTypeByID(p.ParentType)
+	return rt
+}
+
+// parentTypeByID maps a stored parent type ID to the account resource type. An
+// empty ID means no parent.
+func parentTypeByID(id string) (*v2.ResourceType, error) {
+	switch id {
+	case "":
+		return nil, nil
 	case resourceTypeAccountIam.Id:
-		return resourceTypeAccountIam
+		return resourceTypeAccountIam, nil
 	case resourceTypeAccount.Id:
-		return resourceTypeAccount
+		return resourceTypeAccount, nil
 	default:
-		return nil
+		return nil, fmt.Errorf("baton-aws: stored trust scan data has unknown parent type %q", id)
 	}
 }
 
@@ -173,7 +227,7 @@ func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore)
 		return nil, errTrustScanNoStore
 	}
 	plan, err := getOrSetCache(ctx, ss, trustScanPlanKey, func() (trustScanPlan, error) {
-		p, err := s.buildPlan(ctx)
+		p, err := s.buildPlan(ctx, ss)
 		if err != nil {
 			return trustScanPlan{}, err
 		}
@@ -185,9 +239,9 @@ func (s *trustScanSource) planFor(ctx context.Context, ss sessions.SessionStore)
 	return &plan, nil
 }
 
-func (s *trustScanSource) buildPlan(ctx context.Context) (*trustScanPlan, error) {
-	plan := &trustScanPlan{}
-	if s.crossAccount || s.orgsEnabled {
+func (s *trustScanSource) buildPlan(ctx context.Context, ss sessions.SessionStore) (*trustScanPlan, error) {
+	plan := &trustScanPlan{Names: map[string]string{}}
+	if s.crossAccount || s.orgsEnabled || s.needOwnAccount {
 		ownID, err := s.callerAccount(ctx)
 		if err != nil {
 			return nil, err
@@ -198,28 +252,57 @@ func (s *trustScanSource) buildPlan(ctx context.Context) (*trustScanPlan, error)
 	case s.crossAccount:
 		plan.ParentType = resourceTypeAccountIam.Id
 		seen := map[string]bool{plan.OwnID: true}
-		paginator := awsOrgs.NewListAccountsPaginator(s.orgs, &awsOrgs.ListAccountsInput{})
-		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(ctx)
-			if err != nil {
-				return nil, wrapAWSError(fmt.Errorf("baton-aws: listAccounts failed for trust scan: %w", err))
-			}
-			for _, account := range page.Accounts {
-				id := awsSdk.ToString(account.Id)
-				if id == "" || seen[id] {
-					continue
-				}
+		err := s.listAccountNames(ctx, plan, func(id string) {
+			if !seen[id] {
 				seen[id] = true
 				plan.Others = append(plan.Others, id)
 			}
+		})
+		if err != nil {
+			return nil, err
 		}
 		sort.Strings(plan.Others)
 	case s.orgsEnabled:
 		// Organizations without cross-account IAM: only the caller account has
 		// roles, and it has an account resource.
 		plan.ParentType = resourceTypeAccount.Id
+		if s.needOwnAccount {
+			// The name of an account principal must not depend on the order in
+			// which other syncers fill the session store.
+			if err := s.listAccountNames(ctx, plan, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(plan.Names) > 0 {
+		rememberOrgAccountNames(ctx, ss, plan.Names)
 	}
 	return plan, nil
+}
+
+// listAccountNames reads ListAccounts into plan.Names. It calls onAccount, when
+// not nil, with the ID of each account.
+func (s *trustScanSource) listAccountNames(ctx context.Context, plan *trustScanPlan, onAccount func(id string)) error {
+	names, err := listOrgAccountNames(ctx, s.orgs)
+	if err != nil {
+		return wrapAWSError(fmt.Errorf("baton-aws: trust scan: %w", err))
+	}
+	// Map order is random, so sort the IDs. The callback order then stays the
+	// order of the ID, as in the plan.
+	ids := make([]string, 0, len(names))
+	for id := range names {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if name := names[id]; name != "" {
+			plan.Names[id] = name
+		}
+		if onAccount != nil {
+			onAccount(id)
+		}
+	}
+	return nil
 }
 
 // next returns the account after current: the first other account when current
@@ -322,15 +405,16 @@ func (s *trustScanSource) loadClient(ctx context.Context, ss sessions.SessionSto
 }
 
 // errTrustScanNoStore is returned when the trust scan has no session store. The
-// plan, the skip decisions and the page results live in the store, so the scan
+// plan, the assume decisions and the page results live in the store, so the scan
 // cannot run without it.
 var errTrustScanNoStore = errors.New("baton-aws: trust scan requires a session store")
 
-// scanned says whether the scan reads the account and the sync emits an account
-// resource for it. Only then does a provider of that account get the parent.
-// decisions holds the stored assume decisions that scanPage read for the page.
-func (s *trustScanSource) scanned(ctx context.Context, ss sessions.SessionStore, plan *trustScanPlan, accountID string, decisions map[string]string) (bool, error) {
-	if plan.ParentType == "" || accountID == "" {
+// read says whether the scan reads the roles of the account: the caller account,
+// or another account of the plan that the connector can assume into. A temporary
+// assume error is returned, so the page fails. decisions holds the stored
+// assume decisions that scanPage read for the page.
+func (s *trustScanSource) read(ctx context.Context, ss sessions.SessionStore, plan *trustScanPlan, accountID string, decisions map[string]string) (bool, error) {
+	if accountID == "" {
 		return false, nil
 	}
 	if accountID == plan.OwnID {
@@ -381,7 +465,16 @@ func (s *trustScanSource) page(ctx context.Context, ss sessions.SessionStore, pa
 type storedScanPage struct {
 	Services  []storedService  `json:"services,omitempty"`
 	Providers []storedProvider `json:"providers,omitempty"`
+	Accounts  []storedAccount  `json:"accounts,omitempty"`
 	Next      string           `json:"next,omitempty"`
+}
+
+type storedAccount struct {
+	ID         string `json:"id"`
+	AccountID  string `json:"account_id"`
+	ParentType string `json:"parent_type,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Synced     bool   `json:"synced,omitempty"`
 }
 
 type storedService struct {
@@ -414,19 +507,37 @@ func newStoredScanPage(r scanResult, next string) storedScanPage {
 		}
 		out.Providers = append(out.Providers, sp)
 	}
+	for _, a := range r.accountPrincipals {
+		sa := storedAccount{ID: a.id, AccountID: a.accountID, Name: a.name, Synced: a.synced}
+		if a.parentType != nil {
+			sa.ParentType = a.parentType.GetId()
+		}
+		out.Accounts = append(out.Accounts, sa)
+	}
 	return out
 }
 
 func (p storedScanPage) result() (scanResult, error) {
 	var rv scanResult
+	for _, sa := range p.Accounts {
+		rt, err := parentTypeByID(sa.ParentType)
+		if err != nil {
+			return scanResult{}, err
+		}
+		rv.accountPrincipals = append(rv.accountPrincipals, scannedAccountPrincipal{
+			accountPrincipalRef: accountPrincipalRef{id: sa.ID, accountID: sa.AccountID},
+			parentType:          rt,
+			name:                sa.Name,
+			synced:              sa.Synced,
+		})
+	}
 	for _, s := range p.Services {
 		rv.services = append(rv.services, serviceRef{id: s.ID, name: s.Name})
 	}
 	for _, sp := range p.Providers {
-		parent := &trustScanPlan{ParentType: sp.ParentType}
-		rt := parent.parentResourceType()
-		if sp.ParentType != "" && rt == nil {
-			return scanResult{}, fmt.Errorf("baton-aws: stored trust scan page has unknown parent type %q", sp.ParentType)
+		rt, err := parentTypeByID(sp.ParentType)
+		if err != nil {
+			return scanResult{}, err
 		}
 		rv.providers = append(rv.providers, scannedProvider{
 			providerRef:     providerRef{id: sp.ID, kind: sp.Kind, arn: sp.ARN, name: sp.Name, accountID: sp.AccountID},
@@ -504,41 +615,80 @@ func (s *trustScanSource) scanPage(ctx context.Context, ss sessions.SessionStore
 				zap.String("role_arn", awsSdk.ToString(role.Arn)))
 			continue
 		}
-		if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument)); err != nil {
+		if err := acc.add(awsSdk.ToString(role.AssumeRolePolicyDocument), partitionOfARN(awsSdk.ToString(role.Arn))); err != nil {
 			return scanResult{}, "", fmt.Errorf("baton-aws: failed to parse trust policy of role %s in account %s: %w", awsSdk.ToString(role.Arn), account, err)
 		}
 	}
 
-	// Read the stored assume decisions of the provider accounts that need a check
-	// with one store read: the accounts of the plan other than the caller account.
+	// Read the stored assume decisions of the accounts that the page needs with one
+	// store read: the provider and principal accounts of the plan other than the
+	// caller account.
 	var checkIDs []string
 	queued := map[string]bool{}
-	for _, p := range acc.providers {
-		id := p.accountID
+	queue := func(id string) {
 		if id == "" || id == plan.OwnID || queued[id] {
-			continue
+			return
 		}
 		queued[id] = true
 		checkIDs = append(checkIDs, id)
+	}
+	for _, p := range acc.providers {
+		queue(p.accountID)
+	}
+	for _, p := range acc.accountPrincipals {
+		queue(p.accountID)
 	}
 	decisions, err := readAccountAssumes(ctx, ss, checkIDs)
 	if err != nil {
 		return scanResult{}, "", err
 	}
 
-	parents := accountParents{resourceType: plan.parentResourceType(), ids: map[string]bool{}}
+	parents := accountParents{
+		resourceType: plan.parentResourceType(),
+		ids:          map[string]bool{},
+		read:         map[string]bool{},
+		name: func(accountID string) string {
+			// Only the ListAccounts names are used. The session cache is
+			// written by other resource types in no fixed order, so reading it
+			// here would make the name differ between syncs. An empty name
+			// makes the display name use the account ID.
+			return plan.Names[accountID]
+		},
+	}
+	// Each account is decided once, even when many providers and principals
+	// name it.
 	decided := map[string]bool{}
-	for _, p := range acc.providers {
-		if p.accountID == "" || decided[p.accountID] {
-			continue
+	readOK := map[string]bool{}
+	decide := func(accountID string, isPrincipal bool) error {
+		if accountID == "" {
+			return nil
 		}
-		decided[p.accountID] = true
-		ok, err := s.scanned(ctx, ss, plan, p.accountID, decisions)
-		if err != nil {
+		if !decided[accountID] {
+			decided[accountID] = true
+			read, err := s.read(ctx, ss, plan, accountID, decisions)
+			if err != nil {
+				return err
+			}
+			if read && plan.ParentType != "" {
+				parents.ids[accountID] = true
+			}
+			if read {
+				readOK[accountID] = true
+			}
+		}
+		if isPrincipal && readOK[accountID] {
+			parents.read[accountID] = true
+		}
+		return nil
+	}
+	for _, p := range acc.providers {
+		if err := decide(p.accountID, false); err != nil {
 			return scanResult{}, "", err
 		}
-		if ok {
-			parents.ids[p.accountID] = true
+	}
+	for _, p := range acc.accountPrincipals {
+		if err := decide(p.accountID, true); err != nil {
+			return scanResult{}, "", err
 		}
 	}
 	result := acc.result(parents)
