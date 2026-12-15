@@ -190,17 +190,32 @@ func mapSTSWebIdentityError(err error) error {
 	if !errors.As(err, &apiErr) {
 		return status.Error(codes.Internal, "baton-aws: AWS STS request failed")
 	}
-	message := "baton-aws: AWS STS request failed: " + apiErr.ErrorMessage()
-	switch apiErr.ErrorCode() {
+	return status.Error(stsErrorCode(apiErr.ErrorCode()), "baton-aws: AWS STS request failed: "+apiErr.ErrorMessage())
+}
+
+// mapAssumeRoleError wraps an AssumeRole failure with msg. When the chain holds
+// an AWS API error, it returns a gRPC status so callers see a meaningful code
+// (e.g. PermissionDenied when the customer's trust policy rejects us) instead of Unknown.
+func mapAssumeRoleError(err error, msg string) error {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return status.Error(stsErrorCode(apiErr.ErrorCode()), msg+": "+err.Error())
+}
+
+// stsErrorCode maps an AWS STS error code to a gRPC code.
+func stsErrorCode(code string) codes.Code {
+	switch code {
 	case "AccessDenied", "AccessDeniedException", "AuthorizationError":
-		return status.Error(codes.PermissionDenied, message)
+		return codes.PermissionDenied
 	case "ExpiredToken", "ExpiredTokenException", "InvalidIdentityToken", "IDPRejectedClaim":
-		return status.Error(codes.Unauthenticated, message)
+		return codes.Unauthenticated
 	case "InvalidParameterValue", "MalformedPolicyDocument", "PackedPolicyTooLarge":
-		return status.Error(codes.InvalidArgument, message)
+		return codes.InvalidArgument
 	case "Throttling", "ThrottlingException", "TooManyRequestsException":
-		return status.Error(codes.ResourceExhausted, message)
+		return codes.ResourceExhausted
 	default:
-		return status.Error(codes.Internal, message)
+		return codes.Internal
 	}
 }

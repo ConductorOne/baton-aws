@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,23 @@ func TestMapSTSWebIdentityError(t *testing.T) {
 			require.Equal(t, test.want, status.Code(err))
 		})
 	}
+}
+
+func TestMapAssumeRoleError(t *testing.T) {
+	apiErr := &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: sts:AssumeRole"}
+	wrapped := fmt.Errorf("failed to refresh cached credentials, %w", &smithy.OperationError{
+		ServiceID: "STS", OperationName: "AssumeRole", Err: apiErr,
+	})
+
+	err := mapAssumeRoleError(wrapped, "baton-aws: unable to assume role into 'arn:aws:iam::123456789012:role/Test'")
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.ErrorContains(t, err, "unable to assume role into")
+	require.ErrorContains(t, err, "not authorized to perform: sts:AssumeRole")
+
+	plain := errors.New("network unreachable")
+	err = mapAssumeRoleError(plain, "baton-aws: unable to assume role")
+	require.ErrorIs(t, err, plain)
+	require.Equal(t, codes.Unknown, status.Code(err))
 }
 
 func TestIssueSTSWebIdentitySessionRejectsInvalidDuration(t *testing.T) {
