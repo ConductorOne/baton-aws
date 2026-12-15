@@ -496,7 +496,6 @@ func TestS3BucketGrantsFlagEnablesGrants(t *testing.T) {
 		for _, syncer := range connector.ResourceSyncers(context.Background()) {
 			if b, ok := syncer.(*s3BucketResourceType); ok {
 				found = true
-				require.Equal(t, enabled, b.writeEntitlement)
 				require.Equal(t, enabled, b.grants != nil)
 			}
 		}

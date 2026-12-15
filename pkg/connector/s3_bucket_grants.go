@@ -65,16 +65,14 @@ var _ connectorbuilder.StaticEntitlementSyncerV2 = (*s3BucketResourceType)(nil)
 // enableGrants switches the syncer to the write entitlement and grants.
 func (o *s3BucketResourceType) enableGrants(loader *s3GrantsLoader) {
 	o.grants = loader
-	o.writeEntitlement = true
 	o.resourceType = s3BucketResourceTypeWithGrants()
 }
 
-// s3BucketBuilderForCapabilities returns the grants-capable syncer without a
-// loader, only to declare the superset of capabilities.
+// s3BucketBuilderForCapabilities returns the grants-capable syncer with an empty
+// loader that is never called, only to declare the superset of capabilities.
 func s3BucketBuilderForCapabilities() *s3BucketResourceType {
 	o := s3BucketBuilder(nil, "")
-	o.writeEntitlement = true
-	o.resourceType = s3BucketResourceTypeWithGrants()
+	o.enableGrants(&s3GrantsLoader{})
 	return o
 }
 
@@ -82,7 +80,7 @@ func s3BucketBuilderForCapabilities() *s3BucketResourceType {
 // empty when grants are off, which keeps that configuration's behavior unchanged.
 // It does not need the policy loader, so capabilities generation can declare it.
 func (o *s3BucketResourceType) StaticEntitlements(_ context.Context, _ resourceSdk.SyncOpAttrs) ([]*v2.Entitlement, *resourceSdk.SyncOpResults, error) {
-	if !o.writeEntitlement {
+	if o.grants == nil {
 		return nil, nil, nil
 	}
 	return []*v2.Entitlement{
@@ -235,21 +233,8 @@ type s3AccountPolicies struct {
 // s3GrantsLoader builds each account's s3AccountPolicies once and shares it
 // between the Grants calls of all that account's buckets.
 //
-// Why two levels: in Lambda mode each connector RPC is its own invocation, and
-// consecutive calls of one sync can land in different processes or containers,
-// concurrently, with no shared memory. The session store (scoped per sync by the
-// SDK) is what persists between them, so the account is kept there in a compact
-// form (only the statements that can match s3:PutObject or s3:DeleteObject) and
-// the in-memory entry is only a fast path for a warm process. Without a session
-// store (disabled or absent) it falls back to memory alone. A new SyncID reloads;
-// entries are per-call pointers, so data from two syncs is never mixed, and
-// concurrent builders of one account write identical data.
-//
-// A cold invocation costs one manifest read, about ceil(size/4 MB) chunk reads
-// (the store's per-value limit; chunks are cut well below it) and a full decode.
-// Chunks left behind by racing builds are keyed by build ID and never read once
-// a newer manifest is written; they live only until the sync ends, because the
-// SDK's connector Cleanup clears the session store for the sync at its end.
+// One load per account per sync, shared through the session store, with memory as
+// a fast path: connector RPCs can run in different processes.
 type s3GrantsLoader struct {
 	// iamFor returns the IAM client for an account: the connector's own client for
 	// the calling account, the cross-account client for a member account.

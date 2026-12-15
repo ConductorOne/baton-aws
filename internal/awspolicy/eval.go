@@ -9,14 +9,6 @@ import (
 	"strings"
 )
 
-// ConditionalAllowCounts decides how an Allow statement that carries a Condition
-// block is treated. The decision: conditional Allow statements count as allowing,
-// because an access review prefers false positives that reviewers remove over
-// missed access. The condition is not evaluated. Flip this to ignore conditional
-// Allow statements instead. Conditional Deny statements are not applied, because
-// a Deny that may not apply must not remove access.
-const ConditionalAllowCounts = true
-
 // maxSearchStates bounds the product search in keyQuery.search. Policies are
 // short, so this is only a guard; when it is exceeded the query reports "a key
 // exists" (over-report) and flags the result as truncated instead of failing.
@@ -56,6 +48,7 @@ type Statement struct {
 	NotResources []string
 	Principal    Principal
 	// HasCondition is set when the statement has a non-empty Condition block.
+	// A conditional Allow counts as allowing; a conditional Deny is not applied.
 	HasCondition bool
 }
 
@@ -770,9 +763,6 @@ func (i Identity) canDo(b Bucket, action string) (bool, bool) {
 				continue
 			}
 			if st.Allow {
-				if st.HasCondition && !ConditionalAllowCounts {
-					continue
-				}
 				if bucketPolicy && !i.allowNames(st.Principal) {
 					continue
 				}
@@ -853,11 +843,7 @@ func AnyPrincipalCanWrite(doc *Document, partition, bucket string) (bool, error)
 			if !st.actionApplies(action) || !st.Principal.Present || st.Principal.NotPrincipal || !st.Principal.Any {
 				continue
 			}
-			if st.Allow {
-				if st.HasCondition && !ConditionalAllowCounts {
-					continue
-				}
-			} else if st.HasCondition {
+			if !st.Allow && st.HasCondition {
 				continue
 			}
 			ks, ok := st.keySet()

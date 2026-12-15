@@ -98,8 +98,6 @@ type s3BucketResourceType struct {
 	clients       s3ClientProvider
 	defaultRegion string
 
-	// writeEntitlement is set when the static write entitlement is declared.
-	writeEntitlement bool
 	// grants is set when sync-s3-bucket-grants is on; see s3_bucket_grants.go.
 	grants *s3GrantsLoader
 }
