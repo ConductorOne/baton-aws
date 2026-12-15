@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
@@ -24,7 +25,19 @@ const (
 	// s3AccountChunkTargetBytes is the JSON size each chunk is cut at. The store
 	// takes ~4 MB per value; this stays far below it.
 	s3AccountChunkTargetBytes = 1 << 20
+
+	// s3AccountChunkReadBatch is how many chunk keys one GetMany asks for. The
+	// store cuts each GetMany response at sessions.MaxSessionStoreSizeLimit (~4 MB)
+	// and returns the rest as unprocessed keys; in hosted mode the SDK's
+	// MemorySessionCache turns any unprocessed key into an error instead of
+	// retrying. Chunks are up to s3AccountChunkTargetBytes (1 MiB, a little more
+	// when one principal alone is bigger), so 3 of them stay under the cap.
+	s3AccountChunkReadBatch = 3
 )
+
+// Compile-time guard: a full batch of chunks must fit in one store response. It
+// fails to build if the chunk size or the batch grows past the cap.
+const _ = uint(sessions.MaxSessionStoreSizeLimit - s3AccountChunkTargetBytes*s3AccountChunkReadBatch)
 
 func s3AccountManifestKey(accountID string) string {
 	return fmt.Sprintf("s3grants:acct:%s:manifest", accountID)
@@ -234,7 +247,7 @@ func readS3AccountSession(ctx context.Context, ss sessions.SessionStore, account
 	for i := range keys {
 		keys[i] = s3AccountChunkKey(accountID, m.BuildID, i)
 	}
-	got, err := session.UnrollGetMany[[]byte](ctx, ss, keys)
+	got, err := getS3SessionChunks(ctx, ss, keys)
 	if err != nil {
 		return nil, false, fmt.Errorf("baton-aws: session store: reading chunks for account %s: %w", accountID, err)
 	}
@@ -255,6 +268,24 @@ func readS3AccountSession(ctx context.Context, ss sessions.SessionStore, account
 		return miss("a stored principal is not usable", err)
 	}
 	return data, true, nil
+}
+
+// getS3SessionChunks reads the chunk keys s3AccountChunkReadBatch at a time, so
+// no response can pass the store's size cap (see s3AccountChunkReadBatch).
+func getS3SessionChunks(ctx context.Context, ss sessions.SessionStore, keys []string) (map[string][]byte, error) {
+	all := make(map[string][]byte, len(keys))
+	for start := 0; start < len(keys); start += s3AccountChunkReadBatch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := min(start+s3AccountChunkReadBatch, len(keys))
+		got, err := session.UnrollGetMany[[]byte](ctx, ss, keys[start:end])
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(all, got)
+	}
+	return all, nil
 }
 
 // writeS3AccountSession stores the chunks, then the manifest that names them.
@@ -285,8 +316,10 @@ func writeS3AccountSession(ctx context.Context, ss sessions.SessionStore, accoun
 }
 
 // loadManagedPolicyDocuments returns the document of each AWS-managed policy
-// ARN, as raw JSON. It reads the session store in one batch, fetches only the
-// missing ones from IAM, and stores what it fetched. A disabled or absent store
+// ARN, as raw JSON. It reads the session store (UnrollGetMany sends at most 100
+// keys per call, and AWS-managed documents are under 6,144 characters, so a call
+// stays far below the store's response cap), fetches only the missing ones from
+// IAM, and stores what it fetched. A disabled or absent store
 // means everything comes from IAM. A cached document that does not parse counts
 // as missing and is fetched again. accountID only labels errors and logs.
 func loadManagedPolicyDocuments(ctx context.Context, api s3GrantsIAMAPI, ss sessions.SessionStore, accountID string, arns []string) (map[string]string, error) {
