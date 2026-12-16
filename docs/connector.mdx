@@ -210,8 +210,9 @@ Each bucket resource carries these attributes:
 | `aws_region` | The bucket's Region |
 | `bucket_policy_status` | `present`, `none` (the bucket has no bucket policy), or `unavailable` (S3 refused to return the policy: access denied, or the connector's role is not in the bucket owner's account) |
 | `policy_document` | The bucket policy JSON with its keys in sorted order, only when `bucket_policy_status` is `present` |
+| `bucket_policy_allows_any_principal_write` | `"true"` or `"false"`, only with **Sync S3 Bucket Grants** on and `bucket_policy_status` `present` or `none`. See [S3 bucket write grants](#s3-bucket-write-grants) |
 
-Buckets carry no entitlements or grants.
+By default buckets carry no entitlements or grants. To also see which principals can write to them, turn on [S3 bucket write grants](#s3-bucket-write-grants).
 
 Buckets are synced from the connector's own account and, when Organizations cross-account IAM sync is active, from every member account the connector can assume a role into. The connector's own account's buckets are top level, like its IAM users and roles. Member-account buckets are children of their `account_iam` resource and sync only when `account_iam` is synced. Either way, an access review can be scoped to one AWS account by the `aws_account_id` attribute. Directory buckets (S3 Express One Zone) are not synced.
 
@@ -231,7 +232,56 @@ Syncing S3 buckets needs the following permissions on the connector role and, fo
 
 Grant these permissions in **every** account the connector syncs: its own account and each member account. If any of those accounts is denied `s3:ListAllMyBuckets` — for example a member role provisioned for IAM only, or an SCP — the sync fails with a permission error naming the account, and keeps failing until the permission is granted or `s3_bucket` is left out of `--sync-resource-types` (or not opted in in C1). A member account the connector can assume a role into is never skipped for lacking S3 permissions. There is no per-account exclusion. A member account whose role the connector fails to assume is skipped entirely, IAM resources included. That includes a temporary failure, such as throttling or a network error that outlasts the retries, so a member account's buckets can disappear from one sync and return in the next.
 
-If S3 refuses `s3:GetBucketPolicy` for a bucket — for example because the bucket policy itself, an SCP, or a VPC endpoint policy denies reading it — the bucket is still synced, with `bucket_policy_status` set to `unavailable`. If the role is missing `s3:GetBucketPolicy` altogether, every bucket in that account is `unavailable` and the sync still succeeds, so check for accounts where every bucket is `unavailable`. A bucket deleted while the sync runs is left out. Throttling and other AWS errors fail the sync rather than skipping an account or recording a bucket as `none` or `unavailable`.
+If S3 refuses `s3:GetBucketPolicy` for a bucket, the bucket is still synced with `bucket_policy_status` set to `unavailable`. If the role is missing `s3:GetBucketPolicy` altogether, every bucket in that account is `unavailable` and the sync still succeeds, so check for accounts where every bucket is `unavailable`. A bucket deleted while the sync runs is left out. Throttling and other AWS errors fail the sync.
+
+### S3 bucket write grants
+
+Turn on **Sync S3 Bucket Grants** (`--sync-s3-bucket-grants`) to give every synced bucket a `write` entitlement (slug `write`, named after the bucket, read-only: grants cannot be requested or revoked from C1) and grant it to the IAM users, roles, and groups whose policy text allows `s3:PutObject` or `s3:DeleteObject` on at least one object of the bucket. It is off by default and applies only when the S3 Bucket resource type is synced.
+
+The grant reflects what policy text allows, not effective access. The limits below list where it can miss a writer and where it can overstate access.
+
+How the connector decides, per account:
+
+* Only default policy versions are evaluated.
+* A user's policies are its own, its attached managed policies, and those of its groups. A permissions boundary limits users and roles.
+* Each action is evaluated separately over the set of object keys. `Allow arn:aws:s3:::bucket/*` with `Deny arn:aws:s3:::bucket/logs/*` still grants, because other keys remain writable. A Deny that covers every allowed key removes the grant. `NotAction` and `NotResource` are supported.
+* A bucket policy statement that names a role or user by its exact ARN also grants. A user named there is not limited by its permissions boundary. Account roots, services, and federated principals do not grant. An unconditional `Deny` in the identity policies, the boundary, or the bucket policy removes the keys it covers.
+* For a bucket whose policy cannot be read (`bucket_policy_status` is `unavailable`), grants use identity policies only. Grant `s3:GetBucketPolicy` in every synced account to avoid this.
+* Grants to a principal type the run doesn't sync are not shown in C1.
+* With this setting on, every bucket whose `bucket_policy_status` is `present` or `none` also gets the profile key `bucket_policy_allows_any_principal_write`, a string that is `"true"` or `"false"` (omitted when the status is `unavailable`). It is `"true"` when the bucket policy alone, for a principal matching `"*"` or `{"AWS": "*"}`, allows `s3:PutObject` or `s3:DeleteObject` on at least one object key, after subtracting the unconditional `Deny` statements of the same policy that apply to `*`. Conditional Allows count. Use this key to find buckets open to any principal, for example by filtering a campaign on it.
+* **May miss a writer** (a missing grant does not prove a principal cannot write):
+  * An `Allow` that names an assumed-role session (`assumed-role/R/s`) does not grant the role `R`.
+  * An `Allow` with `NotPrincipal` never counts.
+  * A bucket-policy `Allow` to `*` creates no per-principal grant (see `bucket_policy_allows_any_principal_write` above).
+  * Principals in other accounts are not evaluated.
+  * A bucket whose policy cannot be read (`unavailable`) misses grants that only its bucket policy gives.
+* **May overstate access:**
+  * An `Allow` with a `Condition` counts as allowing.
+  * A `Deny` with a `Condition` or with `NotPrincipal` is not applied.
+  * A `Deny` that names an assumed-role session (`assumed-role/R/s`) does not apply to the role `R` (in AWS it blocks only that session).
+  * Policy variables such as `${aws:username}` are not resolved: an `Allow` matches every key the rest of the pattern matches, and a `Deny` ignores only its `Resource` entries that contain a variable.
+  * A policy too complex to evaluate counts as able to write.
+  * For an `unavailable` bucket, its bucket-policy `Deny` statements are not applied.
+  * Service control policies, resource control policies, session policies, KMS key policies, VPC endpoint policies, ACLs, access points, and S3 Block Public Access are not evaluated.
+* Principals that can assume a role with a grant also show access through that role. Group members are evaluated with the group's policies and get their own grants, so a group grant is not passed down to them.
+
+It needs these permissions in **every** synced account, in addition to the S3 permissions above:
+
+```json
+{
+  "Sid": "SyncS3BucketGrants",
+  "Effect": "Allow",
+  "Action": [
+    "iam:GetAccountAuthorizationDetails",
+    "iam:GetPolicy",
+    "iam:GetPolicyVersion"
+  ],
+  "Resource": "*"
+}
+```
+
+Any API error while reading an account's policies, including access denied, fails the sync.
+
 ## Role trust policy principals
 
 The connector reads the trust policy of each IAM role and syncs the principals that can assume the role:
@@ -445,7 +495,8 @@ Next, you will create an inline policy to define the specific data this role can
             "iam:ListUserTags",
             "iam:ListRoleTags",
             "s3:ListAllMyBuckets",
-            "s3:GetBucketPolicy"
+            "s3:GetBucketPolicy",
+            "iam:GetAccountAuthorizationDetails"
           ],
           "Resource": "*"
         },
@@ -547,6 +598,7 @@ Next, you will create an inline policy to define the specific data this role can
 
     * s3:ListAllMyBuckets: Allows C1 to list the general purpose buckets in each account.
     * s3:GetBucketPolicy: Allows C1 to read each bucket's policy document.
+    * iam:GetAccountAuthorizationDetails, iam:GetPolicy, and iam:GetPolicyVersion: Needed only when **Sync S3 Bucket Grants** (`BATON_SYNC_S3_BUCKET_GRANTS`) is enabled, in every synced account. See [S3 bucket write grants](#s3-bucket-write-grants).
 
     **Optional: AWS Organizations Support** Include these permissions if you enable the "Enable support for AWS Organizations" checkbox in the C1 UI.
 
@@ -720,6 +772,7 @@ The permissions policy below is broken into several sections to align with these
 	        "iam:ListRoleTags",
 	        "s3:ListAllMyBuckets",
 	        "s3:GetBucketPolicy",
+	        "iam:GetAccountAuthorizationDetails",
 	        "iam:GetUser",
 	        "iam:ListAccessKeys",
 	        "iam:ListSigningCertificates",
@@ -890,6 +943,7 @@ The permissions policy below is broken into several sections to align with these
 	- `iam:GetLoginProfile` is only needed when **Sync IAM User Console Access** is enabled. It lets C1 report whether an IAM user has a console password.
 	- `organizations:ListTagsForResource`, `iam:ListUserTags` and `iam:ListRoleTags` are only needed when **Sync Resource Tags** is enabled. They let C1 read the tags on each account, IAM user and IAM role. None of the `List*` calls return tags, so these are the only source. If the setting is on and a permission is missing, the sync fails rather than silently omitting tags.
 	- `s3:ListAllMyBuckets` and `s3:GetBucketPolicy` are only needed when the **S3 Bucket** resource type is synced, in every account the connector syncs, including each member account's assumed role. See [S3 buckets](#s3-buckets).
+	- `iam:GetAccountAuthorizationDetails`, `iam:GetPolicy` and `iam:GetPolicyVersion` are only needed when **Sync S3 Bucket Grants** is enabled, in every synced account. See [S3 bucket write grants](#s3-bucket-write-grants).
     </Step>
     <Step>
     Click **Review Policy**.
@@ -1063,6 +1117,10 @@ stringData:
   # Optional: Publish AWS resource tags as the aws_tags profile field
   # Requires organizations:ListTagsForResource, iam:ListUserTags, iam:ListRoleTags
   BATON_SYNC_RESOURCE_TAGS: true
+
+  # Optional: Give each S3 bucket a read-only write entitlement for the principals whose policies allow writes
+  # Requires iam:GetAccountAuthorizationDetails, iam:GetPolicy, iam:GetPolicyVersion
+  BATON_SYNC_S3_BUCKET_GRANTS: true
 
   # Optional: Choose which AWS user type C1 should create when provisioning accounts.
   # "iam_user" (default) creates IAM users. "sso_user" creates AWS Identity Center
@@ -1260,6 +1318,7 @@ resource "aws_iam_role" "ConductorOneIntegration" {
             "iam:ListRoleTags",
             "s3:ListAllMyBuckets",
             "s3:GetBucketPolicy",
+            "iam:GetAccountAuthorizationDetails",
             "sso:DescribePermissionSet",
             "sso:GetInlinePolicyForPermissionSet",
             "sso:ListAccountAssignments",

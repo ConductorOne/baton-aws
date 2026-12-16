@@ -115,6 +115,11 @@ func TestConfigs(t *testing.T) {
 				true,
 				"empty",
 			},
+			{
+				"--sync-s3-bucket-grants",
+				true,
+				"s3 bucket grants stand alone: skipped at runtime unless s3_bucket is synced",
+			},
 			// aws-cn partition. global-aws-sso-region is a SelectField, so the
 			// China regions have to be in its allowed set or field.Validate rejects them
 			// before the connector's own validation ever runs.

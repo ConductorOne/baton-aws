@@ -346,12 +346,15 @@ var (
 	}
 
 	// resourceTypeS3Bucket is an S3 general purpose bucket. It is OptInRequired, so C1
-	// syncs it only when the admin opts in. Its id is the bucket ARN. It carries no
-	// entitlements or grants; the bucket policy document is on the profile.
+	// syncs it only when the admin opts in. Its id is the bucket ARN. The bucket policy
+	// document is on the profile. This base variant is used when sync-s3-bucket-grants
+	// is off; with the flag on, the type gets SkipEntitlements plus a static write
+	// entitlement instead (see s3BucketResourceTypeWithGrants in s3_bucket_grants.go).
 	resourceTypeS3Bucket = &v2.ResourceType{
 		Id:          "s3_bucket",
 		DisplayName: "S3 Bucket",
-		// Buckets have no entitlements or grants, so skip the per-bucket calls.
+		// Without sync-s3-bucket-grants there are no entitlements or grants: skip the
+		// per-bucket calls.
 		Annotations: annotations.New(
 			&v2.SkipEntitlementsAndGrants{},
 			&v2.OptInRequired{},
