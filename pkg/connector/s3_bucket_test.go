@@ -750,7 +750,7 @@ func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
 	on := s3BucketBuilder(nil, "us-east-1")
 	on.enableGrants(&s3GrantsLoader{})
 	for name, pol := range policies {
-		r, err := on.bucketResource(scope, name, nil, pol)
+		r, err := on.bucketResource(scope, name, pol)
 		require.NoError(t, err)
 		v, ok := profileOf(t, r)[s3BucketAnyPrincipalWriteProfileField]
 		if name == "unavailable" {
@@ -763,7 +763,7 @@ func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
 	// Flag off: profile unchanged.
 	off := s3BucketBuilder(nil, "us-east-1")
 	for name, pol := range policies {
-		r, err := off.bucketResource(scope, name, nil, pol)
+		r, err := off.bucketResource(scope, name, pol)
 		require.NoError(t, err)
 		require.NotContains(t, profileOf(t, r), s3BucketAnyPrincipalWriteProfileField)
 	}

@@ -317,8 +317,9 @@ func writeS3AccountSession(ctx context.Context, ss sessions.SessionStore, accoun
 
 // loadManagedPolicyDocuments returns the document of each AWS-managed policy
 // ARN, as raw JSON. It reads the session store (UnrollGetMany sends at most 100
-// keys per call, and AWS-managed documents are under 6,144 characters, so a call
-// stays far below the store's response cap), fetches only the missing ones from
+// keys per call; the largest AWS-managed document is about 150 KB and the 100
+// largest together about 1.6 MB, under the store's 4 MB response cap), fetches
+// only the missing ones from
 // IAM, and stores what it fetched. A disabled or absent store
 // means everything comes from IAM. A cached document that does not parse counts
 // as missing and is fetched again. accountID only labels errors and logs.
