@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -238,7 +237,7 @@ func (o *s3BucketResourceType) bucketResources(
 			if policy.gone {
 				return nil
 			}
-			res, err := o.bucketResource(scope, name, bucket.CreationDate, policy)
+			res, err := o.bucketResource(scope, name, policy)
 			if err != nil {
 				return err
 			}
@@ -368,7 +367,6 @@ func (o *s3BucketResourceType) getBucketPolicy(ctx context.Context, scope bucket
 func (o *s3BucketResourceType) bucketResource(
 	scope bucketScope,
 	name string,
-	createdAt *time.Time,
 	policy bucketPolicyResult,
 ) (*v2.Resource, error) {
 	bucketARN := s3BucketARN(scope.partition, name)
@@ -402,9 +400,6 @@ func (o *s3BucketResourceType) bucketResource(
 	opts := []resourceSdk.ResourceOption{
 		resourceSdk.WithResourceProfile(profile),
 		resourceSdk.WithParentResourceID(scope.parent),
-	}
-	if createdAt != nil && !createdAt.IsZero() {
-		opts = append(opts, resourceSdk.WithResourceCreatedAt(*createdAt))
 	}
 	return resourceSdk.NewResource(name, resourceTypeS3Bucket, bucketARN, opts...)
 }

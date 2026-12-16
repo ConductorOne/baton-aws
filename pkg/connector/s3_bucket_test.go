@@ -213,7 +213,7 @@ func TestS3BucketListPolicyOutcomes(t *testing.T) {
 	require.Equal(t, "us-west-2", p[s3BucketRegionProfileField])
 	require.Equal(t, s3BucketPolicyStatusPresent, p[s3BucketPolicyStatusProfileField])
 	require.Equal(t, canonicalPolicyJSON(doc), p[s3BucketPolicyDocumentProfileField])
-	require.Equal(t, time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC), wp.GetCreatedAt().AsTime())
+	require.Nil(t, wp.GetCreatedAt(), "ListBuckets CreationDate changes on bucket edits, so it is not used")
 
 	for name, want := range map[string]string{
 		"no-policy": s3BucketPolicyStatusNone,
@@ -553,7 +553,6 @@ func TestS3BucketRegionFallsBackToReadRegion(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	require.Equal(t, "us-east-1", profileOf(t, resources[0])[s3BucketRegionProfileField])
-	require.Nil(t, resources[0].GetCreatedAt(), "no creation date from S3 means none on the resource")
 }
 
 // Policy reads run concurrently, but the page keeps ListBuckets order, and one
