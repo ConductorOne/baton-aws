@@ -172,7 +172,7 @@ func (o *AWS) getCallingConfig(ctx context.Context, region string) (awsSdk.Confi
 
 				_, err := callingCreds.Retrieve(ctx)
 				if err != nil {
-					return awsSdk.Config{}, fmt.Errorf("baton-aws: failed to assume role into '%s': %w", o.roleARN, err)
+					return awsSdk.Config{}, mapAssumeRoleError(err, fmt.Sprintf("baton-aws: failed to assume role into '%s'", o.roleARN))
 				}
 
 				return awsSdk.Config{
@@ -221,7 +221,7 @@ func (o *AWS) getCallingConfig(ctx context.Context, region string) (awsSdk.Confi
 			// this is ok, since the cache will keep them.  we want to centralize error handling for this.
 			_, err = callingConfig.Credentials.Retrieve(ctx)
 			if err != nil {
-				return awsSdk.Config{}, fmt.Errorf("baton-aws: unable to assume role into '%s': %w", o.roleARN, err)
+				return awsSdk.Config{}, mapAssumeRoleError(err, fmt.Sprintf("baton-aws: unable to assume role into '%s'", o.roleARN))
 			}
 			return callingConfig, nil
 		}()

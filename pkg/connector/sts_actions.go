@@ -18,6 +18,7 @@ import (
 	awsSdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	configv1 "github.com/conductorone/baton-sdk/pb/c1/config/v1"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/actions"
@@ -190,17 +191,63 @@ func mapSTSWebIdentityError(err error) error {
 	if !errors.As(err, &apiErr) {
 		return status.Error(codes.Internal, "baton-aws: AWS STS request failed")
 	}
-	message := "baton-aws: AWS STS request failed: " + apiErr.ErrorMessage()
-	switch apiErr.ErrorCode() {
+	code, ok := stsErrorCode(apiErr.ErrorCode())
+	if !ok {
+		code = codes.Internal
+	}
+	return status.Error(code, "baton-aws: AWS STS request failed: "+apiErr.ErrorMessage())
+}
+
+// mapAssumeRoleError wraps an AssumeRole failure with msg and, where the cause
+// is clear, gives it a gRPC code instead of Unknown. Throttling, 5xx and
+// token/signature errors follow wrapAWSError (Unavailable, Unauthenticated);
+// STS codes stsErrorCode recognizes (e.g. AccessDenied when the customer's
+// trust policy rejects us) use its mapping. Anything else stays a plain
+// wrapped error.
+//
+// PermissionDenied is safe here despite isAccessDeniedError's fail-soft skips:
+// this only runs from getCallingConfig, whose first call is in SetupClients
+// during connector construction, so a failure stops the connector rather than
+// reaching a sync-time skip.
+func mapAssumeRoleError(err error, msg string) error {
+	wrapped := fmt.Errorf("%s: %w", msg, err)
+
+	if hasAWSErrorCode(err, awsThrottleErrorCodes) {
+		return status.Error(codes.Unavailable, wrapped.Error())
+	}
+	if hasAWSErrorCode(err, awsAuthErrorCodes) {
+		return status.Error(codes.Unauthenticated, wrapped.Error())
+	}
+
+	var responseErr *smithyhttp.ResponseError
+	if errors.As(err, &responseErr) &&
+		responseErr.Response != nil && responseErr.Response.Response != nil &&
+		responseErr.HTTPStatusCode() >= 500 {
+		return status.Error(codes.Unavailable, wrapped.Error())
+	}
+
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		if code, ok := stsErrorCode(apiErr.ErrorCode()); ok {
+			return status.Error(code, wrapped.Error())
+		}
+	}
+	return wrapped
+}
+
+// stsErrorCode maps an AWS STS error code to a gRPC code. ok is false for
+// codes it does not recognize.
+func stsErrorCode(code string) (codes.Code, bool) {
+	switch code {
 	case "AccessDenied", "AccessDeniedException", "AuthorizationError":
-		return status.Error(codes.PermissionDenied, message)
+		return codes.PermissionDenied, true
 	case "ExpiredToken", "ExpiredTokenException", "InvalidIdentityToken", "IDPRejectedClaim":
-		return status.Error(codes.Unauthenticated, message)
+		return codes.Unauthenticated, true
 	case "InvalidParameterValue", "MalformedPolicyDocument", "PackedPolicyTooLarge":
-		return status.Error(codes.InvalidArgument, message)
+		return codes.InvalidArgument, true
 	case "Throttling", "ThrottlingException", "TooManyRequestsException":
-		return status.Error(codes.ResourceExhausted, message)
+		return codes.ResourceExhausted, true
 	default:
-		return status.Error(codes.Internal, message)
+		return codes.Unknown, false
 	}
 }

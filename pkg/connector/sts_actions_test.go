@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -86,6 +89,46 @@ func TestMapSTSWebIdentityError(t *testing.T) {
 		t.Run(test.code, func(t *testing.T) {
 			err := mapSTSWebIdentityError(&smithy.GenericAPIError{Code: test.code, Message: "test"})
 			require.Equal(t, test.want, status.Code(err))
+		})
+	}
+}
+
+func TestMapAssumeRoleError(t *testing.T) {
+	const msg = "baton-aws: unable to assume role into 'arn:aws:iam::123456789012:role/Test'"
+	// Mirrors the SDK chain: credentials cache -> STS OperationError -> API error.
+	assumeRoleErr := func(inner error) error {
+		return fmt.Errorf("failed to refresh cached credentials, %w", &smithy.OperationError{
+			ServiceID: "STS", OperationName: "AssumeRole", Err: inner,
+		})
+	}
+	responseErr := func(statusCode int, inner error) error {
+		return &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: statusCode}},
+			Err:      inner,
+		}
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{name: "access denied", err: assumeRoleErr(&smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: sts:AssumeRole"}), want: codes.PermissionDenied},
+		{name: "throttling", err: assumeRoleErr(&smithy.GenericAPIError{Code: "Throttling", Message: "Rate exceeded"}), want: codes.Unavailable},
+		{name: "invalid client token", err: assumeRoleErr(&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), want: codes.Unauthenticated},
+		{name: "expired token", err: assumeRoleErr(&smithy.GenericAPIError{Code: "ExpiredToken", Message: "expired"}), want: codes.Unauthenticated},
+		{name: "sts 5xx", err: assumeRoleErr(responseErr(http.StatusServiceUnavailable, &smithy.GenericAPIError{Code: "ServiceUnavailable", Message: "unavailable"})), want: codes.Unavailable},
+		{name: "unknown code", err: assumeRoleErr(&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "region disabled"}), want: codes.Unknown},
+		{name: "non-AWS error", err: errors.New("network unreachable"), want: codes.Unknown},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := mapAssumeRoleError(test.err, msg)
+			require.Equal(t, test.want, status.Code(err))
+			require.ErrorContains(t, err, "unable to assume role into")
+			if test.want == codes.Unknown {
+				require.ErrorIs(t, err, test.err)
+			}
 		})
 	}
 }
