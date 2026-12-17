@@ -103,11 +103,17 @@ func (f *AWSClientFactory) getConfig(ctx context.Context, accountId string) (aws
 	)
 
 	// stscreds providers are lazy — constructing one issues no API call. Retrieve once so
-	// this still reports whether the role is assumable at all, which callers rely on to
-	// skip inaccessible accounts (see accountIAMResourceType.parseAssumeRole).
+	// this still reports whether the role is assumable at all. Callers classify the error:
+	// accountIAMResourceType.parseAssumeRole skips an account only on a definitive refusal
+	// (see isSkippableAssumeRoleError) and fails the sync on anything else. Every other
+	// caller, direct or through IAMClientForEntityARN, passes it through wrapAWSError so a
+	// throttled AssumeRole carries codes.Unavailable and the SDK retries it. The caller owns the user-facing log line, so
+	// this one stays at Debug to avoid a duplicate per account.
 	if _, err := creds.Retrieve(ctx); err != nil {
-		l.Warn("Failed to assume role", zap.Error(err), zap.String("roleArn", roleArn))
-		return awsSdk.Config{}, err
+		l.Debug("baton-aws: failed to assume role", zap.Error(err), zap.String("role_arn", roleArn))
+		// %w keeps the STS error chain intact for isSkippableAssumeRoleError and the other
+		// classifiers; the prefix names the role and account for every GetIAMClient caller.
+		return awsSdk.Config{}, fmt.Errorf("baton-aws: failed to assume role %s: %w", roleArn, err)
 	}
 
 	opts := GetAwsConfigOptionsForCredentials(creds, f.baseClient, f.config)
@@ -169,5 +175,12 @@ func (f *AWSClientFactory) IAMClientForEntityARN(ctx context.Context, entityARN 
 		return defaultClient, nil
 	}
 
-	return f.GetIAMClient(ctx, accountID)
+	// Only the AssumeRole failure is classified: the errors above are local (a malformed
+	// ARN, no client configured) and must not pick up an AWS status code. Wrapping here
+	// keeps a throttled AssumeRole retryable for every caller of this function.
+	iamClient, err := f.GetIAMClient(ctx, accountID)
+	if err != nil {
+		return nil, wrapAWSError(err)
+	}
+	return iamClient, nil
 }

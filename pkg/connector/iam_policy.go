@@ -141,7 +141,7 @@ func (o *iamPolicyResourceType) List(ctx context.Context, parentId *v2.ResourceI
 	if parentId != nil {
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, parentId.Resource)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	}
 

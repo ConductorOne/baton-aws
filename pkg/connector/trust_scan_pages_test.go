@@ -303,9 +303,10 @@ func newTestPage(partition, acct string, docs ...string) iam.ListRolesOutput {
 	return out
 }
 
-// A permanent AWS error code skips the account, as account_iam does. A network
-// error, a temporary code (Unavailable or DeadlineExceeded), and a canceled
-// context fail the page.
+// Only a definitive refusal of the member-account role (AccessDenied or
+// RegionDisabledException) skips the account, the same rule account_iam uses. Every
+// other error, including an invalid calling credential, an unrecognized code, a network
+// error, a throttle and a canceled context, fails the page and stores no decision.
 func TestTrustScanAssumeErrorClassification(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -313,13 +314,15 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 		wantSkip bool
 	}{
 		{"access denied", stsAccessDenied(), true},
-		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, true},
+		// AccessDeniedException is the code non-STS services use; STS refuses a role with
+		// AccessDenied, so this is not a definitive refusal of the member-account role.
+		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, false},
 		{"region disabled", wrapAsOperationError(sts.ServiceID, "AssumeRole",
 			&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated in this region"}), true},
 		{"invalid client token", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), true},
+			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), false},
 		{"unknown 4xx code", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), true},
+			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), false},
 		{"plain i/o timeout", errors.New("dial tcp: i/o timeout"), false},
 		{"net op error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
 		{"retries exhausted on net error", wrapAsOperationError(sts.ServiceID, "AssumeRole",
@@ -351,6 +354,7 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Empty(t, next)
+			assert.Empty(t, storedDecision(t, h.ss, testPeerAcct), "a failed page stores no decision")
 		})
 	}
 }
