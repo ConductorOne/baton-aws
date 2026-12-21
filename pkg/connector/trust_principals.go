@@ -141,3 +141,67 @@ func classifyServiceAndProviders(tp trustPrincipals) ([]serviceRef, []providerRe
 	addProviders(tp.webIdentityFederated, providerKindOIDC)
 	return services, providers, skips
 }
+
+// accountPrincipalRef is an account root principal that a trust policy names.
+// id is the resource ID, which holds the partition, and accountID is the
+// 12-digit account.
+type accountPrincipalRef struct {
+	id        string
+	accountID string
+}
+
+// accountRootID builds the root ARN of an account.
+func accountRootID(partition, accountID string) string {
+	return "arn:" + partition + ":iam::" + accountID + ":root"
+}
+
+// isAccountID reports whether s is a 12-digit AWS account ID.
+func isAccountID(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// partitionOfARN returns the partition of an ARN, or the commercial partition
+// when the value is not an ARN.
+func partitionOfARN(value string) string {
+	parsed, err := arn.Parse(value)
+	if err != nil || parsed.Partition == "" {
+		return awsPartition
+	}
+	return parsed.Partition
+}
+
+// accountPrincipalID returns the account principal that a trust policy value
+// names. It accepts arn:<partition>:iam::<12 digits>:root and a bare 12-digit
+// account ID. The ID is the root ARN. A bare ID gets rolePartition, the
+// partition of the role ARN. A trust policy can name an account in the root
+// form or in the bare form, and both must give the same ID. The bare form has
+// no partition. A role cannot be in another partition than the connector, so
+// the role partition is the correct one. Any other value is not an account principal. The
+// scan and the grants both use this function, so a grant principal ID always
+// equals the ID of the emitted resource.
+func accountPrincipalID(value, rolePartition string) (accountPrincipalRef, bool) {
+	value = strings.TrimSpace(value)
+	if isAccountID(value) {
+		if rolePartition == "" {
+			rolePartition = awsPartition
+		}
+		return accountPrincipalRef{id: accountRootID(rolePartition, value), accountID: value}, true
+	}
+	if !strings.HasPrefix(value, "arn:") {
+		return accountPrincipalRef{}, false
+	}
+	parsed, err := arn.Parse(value)
+	if err != nil || parsed.Service != "iam" || parsed.Region != "" ||
+		parsed.Resource != "root" || parsed.Partition == "" || !isAccountID(parsed.AccountID) {
+		return accountPrincipalRef{}, false
+	}
+	return accountPrincipalRef{id: accountRootID(parsed.Partition, parsed.AccountID), accountID: parsed.AccountID}, true
+}

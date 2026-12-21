@@ -60,11 +60,21 @@ func rememberOrgAccountNames(ctx context.Context, ss sessions.SessionStore, name
 	if ss == nil {
 		return
 	}
+	entries := make(map[string]string, len(names))
 	for accountID, accountName := range names {
 		if accountID == "" || accountName == "" {
 			continue
 		}
-		setCachedAccountName(ctx, ss, accountID, accountName)
+		entries[accountNameCacheKey(accountID)] = accountName
+	}
+	if len(entries) == 0 {
+		return
+	}
+	if err := session.SetManyJSON(ctx, ss, entries); err != nil {
+		ctxzap.Extract(ctx).Warn("baton-aws: caching the account names failed, they will be resolved again",
+			zap.Int("accounts", len(entries)),
+			zap.Error(err),
+		)
 	}
 }
 

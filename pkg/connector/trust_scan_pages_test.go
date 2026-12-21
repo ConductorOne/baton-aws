@@ -290,9 +290,23 @@ func TestTrustScanSameServiceInTwoAccounts(t *testing.T) {
 	assert.Len(t, serviceIDs(pages), 1)
 }
 
-// A permanent AWS error code skips the account, as account_iam does. A network
-// error, a temporary code (Unavailable or DeadlineExceeded), and a canceled
-// context fail the page.
+// newTestPage builds a ListRoles page with one role in the account and the
+// partition for each trust document.
+func newTestPage(partition, acct string, docs ...string) iam.ListRolesOutput {
+	out := iam.ListRolesOutput{}
+	for i, d := range docs {
+		out.Roles = append(out.Roles, iamTypes.Role{
+			Arn:                      awsSdk.String("arn:" + partition + ":iam::" + acct + ":role/r" + string(rune('a'+i))),
+			AssumeRolePolicyDocument: awsSdk.String(d),
+		})
+	}
+	return out
+}
+
+// Only a definitive refusal of the member-account role (AccessDenied or
+// RegionDisabledException) skips the account, the same rule account_iam uses. Every
+// other error, including an invalid calling credential, an unrecognized code, a network
+// error, a throttle and a canceled context, fails the page and stores no decision.
 func TestTrustScanAssumeErrorClassification(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -300,13 +314,15 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 		wantSkip bool
 	}{
 		{"access denied", stsAccessDenied(), true},
-		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, true},
+		// AccessDeniedException is the code non-STS services use; STS refuses a role with
+		// AccessDenied, so this is not a definitive refusal of the member-account role.
+		{"access denied exception", &smithy.GenericAPIError{Code: errCodeAccessDeniedException, Message: "denied"}, false},
 		{"region disabled", wrapAsOperationError(sts.ServiceID, "AssumeRole",
 			&smithy.GenericAPIError{Code: "RegionDisabledException", Message: "STS is not activated in this region"}), true},
 		{"invalid client token", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), true},
+			&smithy.GenericAPIError{Code: "InvalidClientTokenId", Message: "bad token"}), false},
 		{"unknown 4xx code", wrapAsOperationError(sts.ServiceID, "AssumeRole",
-			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), true},
+			&smithy.GenericAPIError{Code: "SomethingNew", Message: "boom"}), false},
 		{"plain i/o timeout", errors.New("dial tcp: i/o timeout"), false},
 		{"net op error", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
 		{"retries exhausted on net error", wrapAsOperationError(sts.ServiceID, "AssumeRole",
@@ -338,6 +354,7 @@ func TestTrustScanAssumeErrorClassification(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Empty(t, next)
+			assert.Empty(t, storedDecision(t, h.ss, testPeerAcct), "a failed page stores no decision")
 		})
 	}
 }
@@ -434,7 +451,7 @@ func TestTrustScanAccessDeniedMemoIsReusedOnLaterPages(t *testing.T) {
 }
 
 func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
-	for _, scope := range []trustGrantScope{{}, {servicePrincipals: true}, {identityProviders: true}, allTrustGrants} {
+	for _, scope := range []trustGrantScope{{}, {servicePrincipals: true}, {identityProviders: true}, {accountPrincipals: true}, allTrustGrants} {
 		c := &AWS{iamClient: &iam.Client{}, trustGrantScope: scope}
 		got := map[string]bool{}
 		for _, s := range c.ResourceSyncers(context.Background()) {
@@ -442,6 +459,7 @@ func TestTrustScanBuildersAlwaysRegistered(t *testing.T) {
 		}
 		assert.True(t, got[resourceTypeServicePrincipal.Id], "scope %+v", scope)
 		assert.True(t, got[resourceTypeIdentityProvider.Id], "scope %+v", scope)
+		assert.True(t, got[resourceTypeAccountPrincipal.Id], "scope %+v", scope)
 	}
 }
 
@@ -491,7 +509,7 @@ func (c countingListAccounts) ListAccounts(ctx context.Context, in *awsOrgs.List
 	return c.inner.ListAccounts(ctx, in, o...)
 }
 
-// A page that one type stored is reused by the other type, even from another instance.
+// A page that one type stored is reused by the other two types, even from another instance.
 func TestTrustScanPageIsSharedThroughTheStore(t *testing.T) {
 	lambda := trustDoc(t, svcStmt("sts:AssumeRole", "lambda.amazonaws.com"))
 	ec2 := trustDoc(t, svcStmt("sts:AssumeRole", "ec2.amazonaws.com"))
@@ -503,10 +521,12 @@ func TestTrustScanPageIsSharedThroughTheStore(t *testing.T) {
 	a, b := twoProcesses(own, peer)
 	first := a.readAll(t)
 	second := b.readAll(t)
+	third := a.readAll(t)
 	assert.Equal(t, first, second)
+	assert.Equal(t, first, third)
 	assert.Len(t, first, 3)
 	assert.Equal(t, 1, own.calls)
-	assert.Equal(t, 2, peer.calls, "one ListRoles call for each page, not one for each type")
+	assert.Equal(t, 2, peer.calls, "one ListRoles call for each page, not one for each of the three types")
 }
 
 // A skipped account stays skipped for the whole sync, in every instance.
@@ -649,6 +669,11 @@ func TestTrustScanPageRoundTrip(t *testing.T) {
 			{providerRef: providerRef{id: "p2", kind: "saml", name: "okta"}},
 		},
 	}
+	in.accountPrincipals = []scannedAccountPrincipal{
+		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::222222222222:root", accountID: testPeerAcct},
+			parentType: resourceTypeAccount, name: "peer", synced: true},
+		{accountPrincipalRef: accountPrincipalRef{id: "arn:aws:iam::333333333333:root", accountID: "333333333333"}},
+	}
 	data, err := json.Marshal(newStoredScanPage(in, "next"))
 	require.NoError(t, err)
 	var stored storedScanPage
@@ -662,6 +687,12 @@ func TestTrustScanPageRoundTrip(t *testing.T) {
 	assert.Equal(t, resourceTypeAccountIam.Id, out.providers[0].parentType.Id)
 	assert.Equal(t, testPeerAcct, out.providers[0].parentAccountID)
 	assert.Nil(t, out.providers[1].parentType)
+	require.Len(t, out.accountPrincipals, 2)
+	assert.Equal(t, in.accountPrincipals[0].accountPrincipalRef, out.accountPrincipals[0].accountPrincipalRef)
+	assert.Equal(t, resourceTypeAccount.Id, out.accountPrincipals[0].parentType.Id)
+	assert.Equal(t, "peer", out.accountPrincipals[0].name)
+	assert.True(t, out.accountPrincipals[0].synced)
+	assert.Nil(t, out.accountPrincipals[1].parentType)
 }
 
 func TestTrustScanInvalidPageTokenHasPrefix(t *testing.T) {
@@ -742,6 +773,27 @@ func TestTrustScanParseErrorFailsThePage(t *testing.T) {
 		require.Len(t, res.services, 1)
 		assert.Equal(t, "service:lambda.amazonaws.com", res.services[0].id)
 	})
+}
+
+// Account principals and providers of the same page share one batched skip read,
+// and each account goes through the client once.
+func TestTrustScanPageBatchesSkipKeysForAccountPrincipals(t *testing.T) {
+	peerRoot := "arn:aws:iam::" + testPeerAcct + ":root"
+	otherRoot := "arn:aws:iam::" + testOtherAcct + ":root"
+	doc := trustDoc(t, allowStmt("sts:AssumeRole", map[string]any{"AWS": []string{peerRoot, otherRoot}}))
+	doc2 := trustDoc(t, fedStmt("sts:AssumeRoleWithWebIdentity", peerOIDCARN))
+	h := newScanHarness(testRoleAcct, true, true, []string{testRoleAcct, testPeerAcct, testOtherAcct},
+		map[string]*fakeListRoles{testRoleAcct: onePage(doc, doc2), testPeerAcct: onePage(), testOtherAcct: onePage()})
+	h.assumeErr[testOtherAcct] = stsAccessDenied()
+	store := &countingSessionStore{memorySessionStore: newMemorySessionStore()}
+
+	res, _, err := h.src.scanPage(context.Background(), store, "")
+	require.NoError(t, err)
+	assert.Equal(t, 1, store.skipGetManys)
+	assert.Equal(t, 2, store.skipGets, "one read before each of the two writes")
+	assert.Equal(t, 1, h.assumed[testPeerAcct])
+	assert.Equal(t, 1, h.assumed[testOtherAcct])
+	assert.Len(t, res.accountPrincipals, 2)
 }
 
 // setFailingSessionStore reads from the memory store and fails every write.

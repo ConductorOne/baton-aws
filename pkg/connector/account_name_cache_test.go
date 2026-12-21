@@ -441,3 +441,44 @@ func TestIAMUserList_KeepsPlainDisplayNameForSingleAccount(t *testing.T) {
 	assert.Equal(t, "123456789012", profile["aws_account_id"])
 	assert.Equal(t, "prod", profile["aws_account_name"])
 }
+
+// setCountingSessionStore counts the calls to Set and SetMany.
+type setCountingSessionStore struct {
+	*memorySessionStore
+	sets     int
+	setManys int
+}
+
+func (c *setCountingSessionStore) Set(ctx context.Context, key string, value []byte, opt ...sessions.SessionStoreOption) error {
+	c.sets++
+	return c.memorySessionStore.Set(ctx, key, value, opt...)
+}
+
+func (c *setCountingSessionStore) SetMany(ctx context.Context, values map[string][]byte, opt ...sessions.SessionStoreOption) error {
+	c.setManys++
+	return c.memorySessionStore.SetMany(ctx, values, opt...)
+}
+
+func TestRememberOrgAccountNamesWritesOnce(t *testing.T) {
+	ctx := context.Background()
+	ss := &setCountingSessionStore{memorySessionStore: newMemorySessionStore()}
+
+	rememberOrgAccountNames(ctx, ss, map[string]string{
+		"111111111111": "prod",
+		"222222222222": "dev",
+		"333333333333": "",
+		"":             "no-id",
+	})
+
+	require.Equal(t, 1, ss.setManys)
+	require.Zero(t, ss.sets)
+	name, found := getCachedAccountName(ctx, ss, "111111111111")
+	require.True(t, found)
+	require.Equal(t, "prod", name)
+	_, found = getCachedAccountName(ctx, ss, "333333333333")
+	require.False(t, found)
+	require.Len(t, ss.data, 2)
+
+	rememberOrgAccountNames(ctx, ss, map[string]string{"": "x", "444444444444": ""})
+	require.Equal(t, 1, ss.setManys)
+}

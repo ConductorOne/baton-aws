@@ -80,7 +80,7 @@ func (o *iamUserResourceType) List(ctx context.Context, parentId *v2.ResourceId,
 	if parentId != nil {
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, parentId.Resource)
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	}
 
@@ -324,7 +324,7 @@ func (c *orgAccountNameCache) lookup(
 // ceiling in the low thousands even when raised, is a few hundred kilobytes at
 // worst — small enough that paying for it once beats resolving names a page at a
 // time and re-entering this code on every cache miss.
-func listOrgAccountNames(ctx context.Context, orgClient orgsAPI) (map[string]string, error) {
+func listOrgAccountNames(ctx context.Context, orgClient awsOrgs.ListAccountsAPIClient) (map[string]string, error) {
 	names := make(map[string]string)
 	paginator := awsOrgs.NewListAccountsPaginator(orgClient, &awsOrgs.ListAccountsInput{})
 	for paginator.HasMorePages() {
@@ -418,7 +418,7 @@ func (o *iamUserResourceType) Grants(ctx context.Context, resource *v2.Resource,
 	if resource.GetParentResourceId() != nil {
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, resource.GetParentResourceId().GetResource())
 		if err != nil {
-			return nil, nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	} else {
 		iamClient, err = o.awsClientFactory.IAMClientForEntityARN(ctx, resource.GetId().GetResource(), o.iamClient)
@@ -784,7 +784,7 @@ func (o *iamUserResourceType) Delete(ctx context.Context, resourceId *v2.Resourc
 	if parentResourceID != nil {
 		iamClient, err = o.awsClientFactory.GetIAMClient(ctx, parentResourceID.Resource)
 		if err != nil {
-			return nil, fmt.Errorf("baton-aws: GetIAMClient failed: %w", err)
+			return nil, wrapAWSError(fmt.Errorf("baton-aws: GetIAMClient failed: %w", err))
 		}
 	}
 
