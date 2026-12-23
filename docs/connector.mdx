@@ -1482,7 +1482,7 @@ After applying the Terraform configuration, enable **Sync Secrets** and **Sync I
 <Tab title="CloudFormation">
 ## Configure the AWS connector using CloudFormation
 
-**Use the C1 CloudFormation template to integrate your AWS instance with C1.** It creates the IAM role that C1 assumes, with the same IAM, Identity Center, and Organizations permissions as the Terraform script. In an AWS Organization, it can also create a role in every member account, so you don't have to configure each account by hand.
+**Use the C1 CloudFormation template to integrate your AWS instance with C1.** It creates the IAM role that C1 assumes, with the same IAM, Identity Center, Organizations, and S3 permissions as the Terraform script. In an AWS Organization, it can also create a role in every member account, so you don't have to configure each account by hand.
 
 The CloudFormation template doesn't work in the AWS China (`aws-cn`) partition. For AWS China, see [AWS China (aws-cn) partition](#aws-china-aws-cn-partition).
 
