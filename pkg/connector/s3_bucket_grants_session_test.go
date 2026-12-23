@@ -82,8 +82,7 @@ func failIfCalledLoader(t *testing.T) *s3GrantsLoader {
 
 func sessionGrantsFor(t *testing.T, loader *s3GrantsLoader, ss sessions.SessionStore, policy string) []string {
 	t.Helper()
-	o := s3BucketBuilder(nil, "")
-	o.enableGrants(loader)
+	o := s3BucketBuilder(nil, "", loader)
 	status := s3BucketPolicyStatusNone
 	if policy != "" {
 		status = s3BucketPolicyStatusPresent
@@ -147,8 +146,7 @@ func TestS3GrantsDisabledSessionStoreFallsBackToMemory(t *testing.T) {
 func TestS3GrantsSessionStoreErrorFailsClosed(t *testing.T) {
 	api := fixtureIAM()
 	loader := &s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api, nil }}
-	o := s3BucketBuilder(nil, "")
-	o.enableGrants(loader)
+	o := s3BucketBuilder(nil, "", loader)
 	_, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""),
 		resourceSdk.SyncOpAttrs{SyncID: "s1", Session: &failingSessionStore{}})
 	require.ErrorContains(t, err, "session store")

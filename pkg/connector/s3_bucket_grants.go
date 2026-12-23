@@ -14,7 +14,6 @@ import (
 	iamTypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/conductorone/baton-aws/internal/awspolicy"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
-	"github.com/conductorone/baton-sdk/pkg/annotations"
 	"github.com/conductorone/baton-sdk/pkg/connectorbuilder"
 	grantSdk "github.com/conductorone/baton-sdk/pkg/types/grant"
 	resourceSdk "github.com/conductorone/baton-sdk/pkg/types/resource"
@@ -26,8 +25,7 @@ import (
 )
 
 const (
-	// s3WriteEntitlement is the static entitlement every bucket carries when
-	// sync-s3-bucket-grants is on.
+	// s3WriteEntitlement is the static entitlement every bucket carries.
 	s3WriteEntitlement = "write"
 
 	// s3GrantsPageSize is how many grants one Grants call returns.
@@ -39,50 +37,11 @@ const (
 	s3GrantsManagedPolicyCacheKeyPrefix = "aws-connector-s3-grants-managed-policy:"
 )
 
-// s3BucketResourceTypeWithGrants is the s3_bucket resource type when
-// sync-s3-bucket-grants is on: entitlements come from StaticEntitlements, so only
-// the per-resource Entitlements call is skipped.
-func s3BucketResourceTypeWithGrants() *v2.ResourceType {
-	return &v2.ResourceType{
-		Id:          resourceTypeS3Bucket.Id,
-		DisplayName: resourceTypeS3Bucket.DisplayName,
-		Annotations: annotations.New(
-			&v2.SkipEntitlements{},
-			&v2.OptInRequired{},
-			capabilityPermissions(
-				"s3:ListAllMyBuckets",
-				"s3:GetBucketPolicy",
-				"iam:GetAccountAuthorizationDetails",
-				"iam:GetPolicy",
-				"iam:GetPolicyVersion",
-			),
-		),
-	}
-}
-
 var _ connectorbuilder.StaticEntitlementSyncerV2 = (*s3BucketResourceType)(nil)
 
-// enableGrants switches the syncer to the write entitlement and grants.
-func (o *s3BucketResourceType) enableGrants(loader *s3GrantsLoader) {
-	o.grants = loader
-	o.resourceType = s3BucketResourceTypeWithGrants()
-}
-
-// s3BucketBuilderForCapabilities returns the grants-capable syncer with an empty
-// loader that is never called, only to declare the superset of capabilities.
-func s3BucketBuilderForCapabilities() *s3BucketResourceType {
-	o := s3BucketBuilder(nil, "")
-	o.enableGrants(&s3GrantsLoader{})
-	return o
-}
-
-// StaticEntitlements declares the one entitlement every bucket carries. It is
-// empty when grants are off, which keeps that configuration's behavior unchanged.
+// StaticEntitlements declares the one entitlement every bucket carries.
 // It does not need the policy loader, so capabilities generation can declare it.
 func (o *s3BucketResourceType) StaticEntitlements(_ context.Context, _ resourceSdk.SyncOpAttrs) ([]*v2.Entitlement, *resourceSdk.SyncOpResults, error) {
-	if o.grants == nil {
-		return nil, nil, nil
-	}
 	return []*v2.Entitlement{
 		v2.Entitlement_builder{
 			// No DisplayName or Description: the SDK falls back to the bucket's.
@@ -97,9 +56,6 @@ func (o *s3BucketResourceType) StaticEntitlements(_ context.Context, _ resourceS
 // bucketGrants emits a write grant for every principal of the bucket's account
 // whose policy text allows s3:PutObject or s3:DeleteObject on its objects.
 func (o *s3BucketResourceType) bucketGrants(ctx context.Context, resource *v2.Resource, opts resourceSdk.SyncOpAttrs) ([]*v2.Grant, *resourceSdk.SyncOpResults, error) {
-	if o.grants == nil {
-		return nil, nil, nil
-	}
 	profile := resource.GetProfile().AsMap()
 	accountID, _ := profile[s3BucketAccountIDProfileField].(string)
 	bucketName, _ := profile[s3BucketNameProfileField].(string)

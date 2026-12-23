@@ -156,9 +156,7 @@ func grantPrincipals(grants []*v2.Grant) []string {
 }
 
 func newGrantsSyncer(api s3GrantsIAMAPI) *s3BucketResourceType {
-	o := s3BucketBuilder(nil, "")
-	o.enableGrants(&s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api, nil }})
-	return o
+	return s3BucketBuilder(nil, "", &s3GrantsLoader{iamFor: func(context.Context, string) (s3GrantsIAMAPI, error) { return api, nil }})
 }
 
 func TestS3BucketGrantsPerAccountCombination(t *testing.T) {
@@ -286,30 +284,6 @@ func TestS3BucketGrantsConcurrentCallsBuildOnce(t *testing.T) {
 	require.Equal(t, 2, api.calls) // two pages, one build
 }
 
-func TestS3BucketGrantsOffKeepsBaseBehavior(t *testing.T) {
-	o := s3BucketBuilder(nil, "")
-	require.Same(t, resourceTypeS3Bucket, o.ResourceType(context.Background()))
-	ents, _, err := o.StaticEntitlements(context.Background(), resourceSdk.SyncOpAttrs{})
-	require.NoError(t, err)
-	require.Empty(t, ents)
-	grants, _, err := o.Grants(context.Background(), bucketResource(t, s3BucketPolicyStatusNone, ""), resourceSdk.SyncOpAttrs{})
-	require.NoError(t, err)
-	require.Empty(t, grants)
-
-	ann := annotations.Annotations(o.ResourceType(context.Background()).GetAnnotations())
-	require.True(t, ann.Contains(&v2.OptInRequired{}))
-	require.True(t, ann.Contains(&v2.SkipEntitlementsAndGrants{}))
-	require.False(t, ann.Contains(&v2.SkipEntitlements{}))
-	perms := &v2.CapabilityPermissions{}
-	_, err = ann.Pick(perms)
-	require.NoError(t, err)
-	var names []string
-	for _, p := range perms.GetPermissions() {
-		names = append(names, p.GetPermission())
-	}
-	require.ElementsMatch(t, []string{"s3:ListAllMyBuckets", "s3:GetBucketPolicy"}, names)
-}
-
 // A bucket-policy Allow naming a user by exact ARN grants it despite a
 // permissions boundary (the same-account user bypass), while a bucket-policy
 // Deny naming a user with an identity Allow removes the grant.
@@ -340,7 +314,7 @@ func TestS3BucketGrantsBucketPolicyVersusBoundaryAndDeny(t *testing.T) {
 	require.Equal(t, []string{"iam_user arn:aws:iam::111111111111:user/limited"}, grantPrincipals(grants))
 }
 
-func TestS3BucketGrantsOnDeclaresWriteEntitlement(t *testing.T) {
+func TestS3BucketDeclaresWriteEntitlement(t *testing.T) {
 	o := newGrantsSyncer(fixtureIAM())
 	rt := o.ResourceType(context.Background())
 	require.Equal(t, "s3_bucket", rt.GetId())
@@ -351,6 +325,18 @@ func TestS3BucketGrantsOnDeclaresWriteEntitlement(t *testing.T) {
 	}
 	require.True(t, skipEnts)
 	require.False(t, skipBoth)
+	perms := &v2.CapabilityPermissions{}
+	rtAnn := annotations.Annotations(rt.GetAnnotations())
+	_, err := rtAnn.Pick(perms)
+	require.NoError(t, err)
+	var names []string
+	for _, p := range perms.GetPermissions() {
+		names = append(names, p.GetPermission())
+	}
+	require.ElementsMatch(t, []string{
+		"s3:ListAllMyBuckets", "s3:GetBucketPolicy",
+		"iam:GetAccountAuthorizationDetails", "iam:GetPolicy", "iam:GetPolicyVersion",
+	}, names)
 
 	ents, _, err := o.StaticEntitlements(context.Background(), resourceSdk.SyncOpAttrs{})
 	require.NoError(t, err)
@@ -479,26 +465,5 @@ func TestS3BucketGrantsCarrySlimBucketTarget(t *testing.T) {
 		require.Equal(t, grantsTest, g.GetEntitlement().GetResource().GetId().GetResource())
 		require.Equal(t, resourceTypeS3Bucket.GetId(), g.GetEntitlement().GetResource().GetId().GetResourceType())
 		require.Nil(t, g.GetEntitlement().GetResource().GetProfile())
-	}
-}
-
-// The grants flag alone enables the write entitlement and grants.
-func TestS3BucketGrantsFlagEnablesGrants(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		connector := &AWS{
-			syncS3BucketGrants: enabled,
-			partition:          "aws",
-			globalRegion:       "us-east-1",
-			iamClient:          &iam.Client{},
-			awsClientFactory:   &AWSClientFactory{},
-		}
-		found := false
-		for _, syncer := range connector.ResourceSyncers(context.Background()) {
-			if b, ok := syncer.(*s3BucketResourceType); ok {
-				found = true
-				require.Equal(t, enabled, b.grants != nil)
-			}
-		}
-		require.True(t, found, "the s3_bucket syncer is always registered")
 	}
 }

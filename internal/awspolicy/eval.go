@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// maxSearchStates bounds the product search in keyQuery.search. Policies are
+// maxSearchStates bounds the product search in keyQuery.searchOne. Policies are
 // short, so this is only a guard; when it is exceeded the query reports "a key
 // exists" (over-report) and flags the result as truncated instead of failing.
 // It is a variable so tests can lower it.
@@ -452,11 +452,44 @@ func (n globNFA) step(states []bool, c rune) []bool {
 func (n globNFA) accepting(states []bool) bool { return states[len(n.toks)] }
 
 // search reports whether a non-empty key satisfies the query, and whether the
-// answer is only "found" because the state bound was hit (truncated). It explores the
+// answer is only "found" because the state bound was hit (truncated).
+//
+// A key is in the union require[0] exactly when it is in one of its globs, so
+// each glob is searched on its own against the other constraints. That keeps
+// the product small when the first union (the Allows) holds many globs. An exact
+// hit wins over a truncated one.
+func (q keyQuery) search() (bool, bool) {
+	if len(q.require) == 0 {
+		return q.searchOne()
+	}
+	truncated := false
+	for _, ks := range q.require[0] {
+		// A complement or "all" set cannot be split.
+		parts := []keySet{ks}
+		if !ks.all && !ks.complement {
+			parts = parts[:0]
+			for _, g := range ks.globs {
+				parts = append(parts, keySet{globs: []string{g}})
+			}
+		}
+		for _, part := range parts {
+			qq := q
+			qq.require = append([][]keySet{{part}}, q.require[1:]...)
+			found, trunc := qq.searchOne()
+			if found && !trunc {
+				return true, false
+			}
+			truncated = truncated || trunc
+		}
+	}
+	return truncated, truncated
+}
+
+// searchOne is search without the split of require[0]. It explores the
 // product of all the globs' NFAs breadth first over an alphabet made of every
 // literal in the patterns plus one character no pattern mentions, with a visited
 // set, so the answer is exact set algebra and does not depend on pattern text.
-func (q keyQuery) search() (bool, bool) {
+func (q keyQuery) searchOne() (bool, bool) {
 	for _, u := range q.require {
 		if len(u) == 0 {
 			return false, false

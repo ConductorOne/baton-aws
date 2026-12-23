@@ -2,7 +2,10 @@ package awspolicy
 
 import (
 	"net/url"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -201,6 +204,32 @@ func TestEvaluateWriteObjectsTruncated(t *testing.T) {
 	res = id.EvaluateWriteObjects(Bucket{Partition: "aws", Name: "b", AccountID: testAccount})
 	require.False(t, res.Writable)
 	require.False(t, res.Truncated)
+}
+
+func TestEvaluateWriteObjectsManyAllowGlobsUnderDeny(t *testing.T) {
+	for _, count := range []int{9, 10} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			globs := make([]string, 0, count)
+			for i := 0; i < count; i++ {
+				globs = append(globs, `"arn:aws:s3:::data/`+strconv.Itoa(i)+`/*/tmp/*.log"`)
+			}
+			id := Identity{ARN: testRole, AccountID: testAccount, Policies: []*Document{mustDoc(t, policy(
+				stmt("Allow", `"s3:PutObject"`, "["+strings.Join(globs, ",")+"]"),
+			))}}
+			bk := Bucket{Partition: "aws", Name: "data", AccountID: testAccount, Policy: mustDoc(t, policy(
+				`{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::data/*"}`))}
+
+			start := time.Now()
+			res := id.EvaluateWriteObjects(bk)
+			elapsed := time.Since(start)
+
+			require.False(t, res.Writable)
+			require.False(t, res.Truncated)
+			// Generous bound: it only has to catch a product blow-up.
+			require.Less(t, elapsed, 2*time.Second)
+			t.Logf("evaluated %d allow globs in %s", count, elapsed)
+		})
+	}
 }
 
 func TestMayWritePrefilter(t *testing.T) {

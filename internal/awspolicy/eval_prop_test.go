@@ -142,3 +142,46 @@ func TestBucketFilterAndPrefilterProperty(t *testing.T) {
 	}
 	require.Greater(t, writable, iterations/20, "generator should produce writable cases")
 }
+
+// TestSplitSearchMatchesProductProperty checks that searching the globs of
+// require[0] one by one gives the same answer as one product search.
+func TestSplitSearchMatchesProductProperty(t *testing.T) {
+	rng := rand.New(rand.NewSource(7)) //nolint:gosec // deterministic test data
+	const prefix = "arn:aws:s3:::b/"
+	suffixes := []string{"*", "a*", "*a", "?", "??", "a/b", "*/x", "ab", "b*"}
+	randSet := func() keySet {
+		if rng.Intn(10) == 0 {
+			return keySet{all: true}
+		}
+		var globs []string
+		for i := 1 + rng.Intn(3); i > 0; i-- {
+			globs = append(globs, prefix+suffixes[rng.Intn(len(suffixes))])
+		}
+		return keySet{globs: globs, complement: rng.Intn(5) == 0}
+	}
+	randSets := func(minSets, maxSets int) []keySet {
+		var out []keySet
+		for i := minSets + rng.Intn(maxSets-minSets+1); i > 0; i-- {
+			out = append(out, randSet())
+		}
+		return out
+	}
+
+	found := 0
+	for it := 0; it < 5000; it++ {
+		q := keyQuery{prefix: prefix, require: [][]keySet{randSets(1, 3)}, forbid: randSets(0, 2)}
+		if rng.Intn(3) == 0 {
+			q.require = append(q.require, randSets(0, 2))
+		}
+		want, wantTrunc := q.searchOne()
+		got, gotTrunc := q.search()
+		require.False(t, wantTrunc, "iteration %d", it)
+		require.False(t, gotTrunc, "iteration %d", it)
+		require.Equal(t, want, got, "iteration %d", it)
+		if got {
+			found++
+		}
+	}
+	require.Greater(t, found, 500)
+	require.Less(t, found, 4500)
+}

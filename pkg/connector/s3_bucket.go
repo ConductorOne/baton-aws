@@ -40,8 +40,8 @@ const (
 	s3BucketRegionProfileField         = "aws_region"
 	s3BucketPolicyStatusProfileField   = "bucket_policy_status"
 	s3BucketPolicyDocumentProfileField = "policy_document"
-	// s3BucketAnyPrincipalWriteProfileField is only set when sync-s3-bucket-grants
-	// is on, as the string "true" or "false" so campaigns can filter on it.
+	// s3BucketAnyPrincipalWriteProfileField is the string "true" or "false" so
+	// campaigns can filter on it.
 	s3BucketAnyPrincipalWriteProfileField = "bucket_policy_allows_any_principal_write"
 
 	// bucket_policy_status separates "this bucket has no policy" from "the
@@ -97,7 +97,7 @@ type s3BucketResourceType struct {
 	clients       s3ClientProvider
 	defaultRegion string
 
-	// grants is set when sync-s3-bucket-grants is on; see s3_bucket_grants.go.
+	// grants reads the IAM policies behind the write grants; see s3_bucket_grants.go.
 	grants *s3GrantsLoader
 }
 
@@ -111,11 +111,12 @@ type s3BucketPageState struct {
 	Unavailable int    `json:"unavailable,omitempty"`
 }
 
-func s3BucketBuilder(clients s3ClientProvider, defaultRegion string) *s3BucketResourceType {
+func s3BucketBuilder(clients s3ClientProvider, defaultRegion string, grants *s3GrantsLoader) *s3BucketResourceType {
 	return &s3BucketResourceType{
 		resourceType:  resourceTypeS3Bucket,
 		clients:       clients,
 		defaultRegion: defaultRegion,
+		grants:        grants,
 	}
 }
 
@@ -380,21 +381,19 @@ func (o *s3BucketResourceType) bucketResource(
 	if policy.document != "" {
 		profile[s3BucketPolicyDocumentProfileField] = policy.document
 	}
-	if o.grants != nil {
-		switch policy.status {
-		case s3BucketPolicyStatusNone:
-			profile[s3BucketAnyPrincipalWriteProfileField] = "false"
-		case s3BucketPolicyStatusPresent:
-			doc, err := awspolicy.ParseDocument(policy.document)
-			if err != nil {
-				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
-			}
-			anyWrite, err := awspolicy.AnyPrincipalCanWrite(doc, scope.partition, name)
-			if err != nil {
-				return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
-			}
-			profile[s3BucketAnyPrincipalWriteProfileField] = strconv.FormatBool(anyWrite)
+	switch policy.status {
+	case s3BucketPolicyStatusNone:
+		profile[s3BucketAnyPrincipalWriteProfileField] = "false"
+	case s3BucketPolicyStatusPresent:
+		doc, err := awspolicy.ParseDocument(policy.document)
+		if err != nil {
+			return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
 		}
+		anyWrite, err := awspolicy.AnyPrincipalCanWrite(doc, scope.partition, name)
+		if err != nil {
+			return nil, fmt.Errorf("baton-aws: bucket %s policy: %w", name, err)
+		}
+		profile[s3BucketAnyPrincipalWriteProfileField] = strconv.FormatBool(anyWrite)
 	}
 
 	opts := []resourceSdk.ResourceOption{

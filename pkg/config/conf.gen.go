@@ -22,7 +22,6 @@ type Aws struct {
 	SyncIamUserConsoleAccess bool `mapstructure:"sync-iam-user-console-access"`
 	SyncOnlyAttachedPolicies bool `mapstructure:"sync-only-attached-policies"`
 	SyncResourceTags bool `mapstructure:"sync-resource-tags"`
-	SyncS3BucketGrants bool `mapstructure:"sync-s3-bucket-grants"`
 	CreateAccountResourceType string `mapstructure:"create-account-resource-type"`
 }
 

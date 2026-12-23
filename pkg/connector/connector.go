@@ -60,7 +60,6 @@ type Config struct {
 	SyncIAMUserConsoleAccess        bool
 	SyncOnlyAttachedPolicies        bool
 	SyncResourceTags                bool
-	SyncS3BucketGrants              bool
 
 	AccountProvisioningTarget string
 }
@@ -117,7 +116,6 @@ type AWS struct {
 	syncOnlyAttachedPolicies   bool
 	syncIAMPolicyGrants        bool
 	syncResourceTags           bool
-	syncS3BucketGrants         bool
 	partition                  string
 
 	// trustGrantScope says which opt-in trust principal types this sync emits.
@@ -415,7 +413,6 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		SyncIAMUserConsoleAccess:        awsc.SyncIamUserConsoleAccess,
 		SyncOnlyAttachedPolicies:        awsc.SyncOnlyAttachedPolicies,
 		SyncResourceTags:                awsc.SyncResourceTags,
-		SyncS3BucketGrants:              awsc.SyncS3BucketGrants,
 		AccountProvisioningTarget:       awsc.CreateAccountResourceType,
 	}
 	if config.AccountProvisioningTarget == "" {
@@ -458,7 +455,6 @@ func New(ctx context.Context, awsc *cfg.Aws, connectorOpts *cli.ConnectorOpts) (
 		syncOnlyAttachedPolicies: config.SyncOnlyAttachedPolicies,
 		syncIAMPolicyGrants:      syncIAMPolicyGrants,
 		syncResourceTags:         config.SyncResourceTags,
-		syncS3BucketGrants:       config.SyncS3BucketGrants,
 		partition:                config.partition(),
 
 		accountProvisioningTarget: config.AccountProvisioningTarget,
@@ -673,12 +669,7 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 
 	l.Debug("creating s3BucketBuilder")
 	s3Clients := newAWSS3ClientProvider(c, c.awsClientFactory)
-	buckets := s3BucketBuilder(s3Clients, c.s3Region())
-	if c.syncS3BucketGrants {
-		l.Debug("syncS3BucketGrants. enabling the s3_bucket write entitlement and grants")
-		buckets.enableGrants(newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients))
-	}
-	rs = append(rs, buckets)
+	rs = append(rs, s3BucketBuilder(s3Clients, c.s3Region(), newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients)))
 
 	// Registered always; trustGrantScope skips grants to an unselected type.
 	scan := newTrustScanSource(c)
@@ -723,7 +714,8 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true),
 		secretBuilder(nil, nil),
-		s3BucketBuilderForCapabilities(),
+		// The loader is never called here, only the declarations are read.
+		s3BucketBuilder(nil, "", &s3GrantsLoader{}),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
 		accountPrincipalBuilder(nil),

@@ -64,6 +64,9 @@ type fakeS3Client struct {
 	region    string
 }
 
+// minimalBucketPolicy is the smallest bucket policy the connector can parse.
+const minimalBucketPolicy = `{"Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"*"}]}`
+
 func (c *fakeS3Client) ListBuckets(_ context.Context, in *s3.ListBucketsInput, _ ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
 	c.parent.mu.Lock()
 	defer c.parent.mu.Unlock()
@@ -189,7 +192,7 @@ func TestS3BucketListPolicyOutcomes(t *testing.T) {
 			},
 		},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	resources, next, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -248,10 +251,10 @@ func TestS3BucketListPolicyOutcomes(t *testing.T) {
 func TestS3BucketListMemberAccount(t *testing.T) {
 	fake := &fakeS3{
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("member-bucket", "ap-south-1")}}},
-		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"member-bucket": policyOK(`{}`)},
+		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"member-bucket": policyOK(minimalBucketPolicy)},
 	}
 	provider := &fakeS3Provider{s3: fake, callingID: testCallingAccountID}
-	b := s3BucketBuilder(provider, "us-east-1")
+	b := s3BucketBuilder(provider, "us-east-1", &s3GrantsLoader{})
 
 	parent := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	resources, _, err := listS3Buckets(t, b, parent, "")
@@ -276,11 +279,11 @@ func TestS3BucketListPaginationFollowsContinuationToken(t *testing.T) {
 			"tok-2": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}},
 		},
 		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){
-			"a": policyOK(`{}`),
-			"b": policyOK(`{}`),
+			"a": policyOK(minimalBucketPolicy),
+			"b": policyOK(minimalBucketPolicy),
 		},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	first, next, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -331,7 +334,7 @@ func TestS3BucketListFailures(t *testing.T) {
 				listErr:   tc.listErr,
 				policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"x": tc.policy},
 			}
-			b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+			b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 			resources, _, err := listS3Buckets(t, b, nil, "")
 			require.Error(t, err)
@@ -350,9 +353,9 @@ func TestS3BucketListFailures(t *testing.T) {
 func TestS3BucketListRespectsCancellation(t *testing.T) {
 	fake := &fakeS3{
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("x", "us-east-1")}}},
-		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"x": policyOK(`{}`)},
+		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"x": policyOK(minimalBucketPolicy)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -480,9 +483,9 @@ func TestS3BucketListSkipsUnnamedBucket(t *testing.T) {
 			bucket("named", "us-east-1"),
 			{Name: awsSdk.String("")},
 		}}},
-		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"named": policyOK(`{}`)},
+		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"named": policyOK(minimalBucketPolicy)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	resources, next, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -545,9 +548,9 @@ func TestGetS3ClientPropagatesAssumeFailure(t *testing.T) {
 func TestS3BucketRegionFallsBackToReadRegion(t *testing.T) {
 	fake := &fakeS3{
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{{Name: awsSdk.String("no-region")}}}},
-		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"no-region": policyOK(`{}`)},
+		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"no-region": policyOK(minimalBucketPolicy)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -566,11 +569,11 @@ func TestS3BucketConcurrentReadsKeepOrderAndFailWhole(t *testing.T) {
 		buckets = append(buckets, bucket(name, "us-east-1"))
 		policies[name] = func(string) (*s3.GetBucketPolicyOutput, error) {
 			time.Sleep(time.Duration(n-i) * time.Millisecond) // finish out of order
-			return &s3.GetBucketPolicyOutput{Policy: awsSdk.String(`{}`)}, nil
+			return &s3.GetBucketPolicyOutput{Policy: awsSdk.String(minimalBucketPolicy)}, nil
 		}
 	}
 	fake := &fakeS3{listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: buckets}}, policies: policies}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
@@ -618,18 +621,18 @@ func TestS3BucketParents(t *testing.T) {
 	newFake := func() *fakeS3 {
 		return &fakeS3{
 			listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}},
-			policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"b": policyOK(`{}`)},
+			policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"b": policyOK(minimalBucketPolicy)},
 		}
 	}
 
-	b := s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 	resources, _, err := listS3Buckets(t, b, nil, "")
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	require.Nil(t, resources[0].GetParentResourceId())
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
-	b = s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1")
+	b = s3BucketBuilder(&fakeS3Provider{s3: newFake(), callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 	resources, _, err = listS3Buckets(t, b, member, "")
 	require.NoError(t, err)
 	require.Equal(t, resourceTypeAccountIam.Id, resources[0].GetParentResourceId().GetResourceType())
@@ -641,7 +644,7 @@ func TestS3BucketParents(t *testing.T) {
 // it synced before read as deleted, while a failed sync leaves C1's prior state.
 func TestS3MemberAccountListDeniedFailsSync(t *testing.T) {
 	fake := &fakeS3{listErr: s3ResponseError(errCodeAccessDenied, http.StatusForbidden, nil)}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	resources, _, err := listS3Buckets(t, b, member, "")
@@ -670,9 +673,9 @@ func TestS3ProviderUsesCachedCallerIdentity(t *testing.T) {
 func TestS3BucketIDPartitionFromCaller(t *testing.T) {
 	fake := &fakeS3{
 		listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("cn-bucket", "cn-north-1")}}},
-		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"cn-bucket": policyOK(`{}`)},
+		policies:  map[string]func(string) (*s3.GetBucketPolicyOutput, error){"cn-bucket": policyOK(minimalBucketPolicy)},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID, partition: "aws-cn"}, "cn-north-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID, partition: "aws-cn"}, "cn-north-1", &s3GrantsLoader{})
 
 	for _, parent := range []*v2.ResourceId{nil, {ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}} {
 		resources, _, err := listS3Buckets(t, b, parent, "")
@@ -697,7 +700,7 @@ func TestS3ProviderRejectsUnparseableCallerARN(t *testing.T) {
 // instead of producing IDs from a guessed partition.
 func TestS3MemberAccountFailsWhenCallerIdentityFails(t *testing.T) {
 	fake := &fakeS3{listPages: map[string]*s3.ListBucketsOutput{"": {Buckets: []s3Types.Bucket{bucket("b", "us-east-1")}}}}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, idErr: errors.New("baton-aws: sts.GetCallerIdentity failed: boom")}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, idErr: errors.New("baton-aws: sts.GetCallerIdentity failed: boom")}, "us-east-1", &s3GrantsLoader{})
 
 	member := &v2.ResourceId{ResourceType: resourceTypeAccountIam.Id, Resource: testMemberAccountID}
 	resources, _, err := listS3Buckets(t, b, member, "")
@@ -746,9 +749,8 @@ func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
 	}
 	want := map[string]any{"open": "true", "none": "false"}
 
-	// Flag on: key present as a string for present/none, omitted for unavailable.
-	on := s3BucketBuilder(nil, "us-east-1")
-	on.enableGrants(&s3GrantsLoader{})
+	// The key is a string for present/none and omitted for unavailable.
+	on := s3BucketBuilder(nil, "us-east-1", &s3GrantsLoader{})
 	for name, pol := range policies {
 		r, err := on.bucketResource(scope, name, pol)
 		require.NoError(t, err)
@@ -758,14 +760,6 @@ func TestS3BucketAnyPrincipalWriteProfileKey(t *testing.T) {
 			continue
 		}
 		require.Equal(t, want[name], v)
-	}
-
-	// Flag off: profile unchanged.
-	off := s3BucketBuilder(nil, "us-east-1")
-	for name, pol := range policies {
-		r, err := off.bucketResource(scope, name, pol)
-		require.NoError(t, err)
-		require.NotContains(t, profileOf(t, r), s3BucketAnyPrincipalWriteProfileField)
 	}
 }
 
@@ -805,7 +799,7 @@ func TestS3BucketAllUnavailableLogsOncePerAccount(t *testing.T) {
 		},
 		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"a": denied, "b": denied},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 
 	entries := listS3BucketsLogged(t, b, "sync-1")
 	require.Len(t, entries, 1, "one log for the account, not one per page")
@@ -822,10 +816,10 @@ func TestS3BucketSomeReadableDoesNotLogUnavailableSummary(t *testing.T) {
 		},
 		policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){
 			"a": policyErr(s3APIError("AccessDenied")),
-			"b": policyOK(`{}`),
+			"b": policyOK(minimalBucketPolicy),
 		},
 	}
-	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+	b := s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 	require.Empty(t, listS3BucketsLogged(t, b, "sync-1"))
 }
 
@@ -841,7 +835,7 @@ func TestS3BucketUnavailableTallyCrossesInvocations(t *testing.T) {
 			},
 			policies: map[string]func(string) (*s3.GetBucketPolicyOutput, error){"a": denied, "b": second},
 		}
-		return s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1")
+		return s3BucketBuilder(&fakeS3Provider{s3: fake, callingID: testCallingAccountID}, "us-east-1", &s3GrantsLoader{})
 	}
 	run := func(second func(string) (*s3.GetBucketPolicyOutput, error)) []string {
 		var buf bytes.Buffer
@@ -864,6 +858,6 @@ func TestS3BucketUnavailableTallyCrossesInvocations(t *testing.T) {
 	require.Contains(t, out[len(out)-1], "s3:GetBucketPolicy is likely missing")
 	require.Equal(t, 1, strings.Count(out[len(out)-1], "likely missing"))
 
-	out = run(policyOK(`{}`))
+	out = run(policyOK(minimalBucketPolicy))
 	require.Empty(t, out[len(out)-1])
 }
