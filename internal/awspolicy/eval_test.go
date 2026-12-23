@@ -252,7 +252,8 @@ func TestMayWritePrefilter(t *testing.T) {
 func (i Identity) canWrite(b Bucket) bool { return i.EvaluateWriteObjects(b).Writable }
 
 func (q keyQuery) exists() bool {
-	found, _ := q.search()
+	budget := maxSearchStates
+	found, _ := q.search(&budget)
 	return found
 }
 
@@ -297,6 +298,59 @@ func TestAnyPrincipalCanWrite(t *testing.T) {
 			got, err := AnyPrincipalCanWrite(mustDoc(t, tt.doc), "aws", "b")
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// Each Allow (and boundary) glob below is covered by the one bucket-wide Deny, so
+// nothing is writable, however many other Deny and boundary globs there are.
+func TestEvaluateWriteObjectsCoveredByOneDeny(t *testing.T) {
+	// patterns returns a JSON Resource list of P(from..to).
+	patterns := func(from, to int) string {
+		var globs []string
+		for n := from; n <= to; n++ {
+			globs = append(globs, `"arn:aws:s3:::data/*/x`+strconv.Itoa(n)+`/*/tmp/*.log"`)
+		}
+		return "[" + strings.Join(globs, ",") + "]"
+	}
+	tests := []struct {
+		name, allow, boundary, extraDeny string
+		// deny is the covering Deny's resource; empty means the whole bucket.
+		deny string
+	}{
+		{name: "allow all, many denies", allow: `"*"`, extraDeny: patterns(1, 8)},
+		{name: "allow all arns, many denies", allow: `"arn:aws:s3:::*"`, extraDeny: patterns(1, 8)},
+		{name: "allow all, many boundary globs", allow: `"*"`, boundary: patterns(1, 12)},
+		{name: "many allows, many denies", allow: patterns(1, 10), extraDeny: patterns(11, 22)},
+		// Not decidable from the text alone: needs the one-Deny search.
+		{name: "suffix deny", allow: patterns(1, 10), extraDeny: patterns(11, 22), deny: "arn:aws:s3:::data/*.log"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := Identity{ARN: testRole, AccountID: testAccount, Policies: []*Document{mustDoc(t, policy(
+				stmt("Allow", `"s3:*"`, tt.allow),
+			))}}
+			if tt.boundary != "" {
+				id.Boundary = mustDoc(t, policy(stmt("Allow", `"s3:*"`, tt.boundary)))
+			}
+			deny := tt.deny
+			if deny == "" {
+				deny = "arn:aws:s3:::data/*"
+			}
+			denies := []string{`{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"` + deny + `"}`}
+			if tt.extraDeny != "" {
+				denies = append(denies, `{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":`+tt.extraDeny+`}`)
+			}
+			bk := Bucket{Partition: "aws", Name: "data", AccountID: testAccount, Policy: mustDoc(t, policy(denies...))}
+
+			start := time.Now()
+			res := id.EvaluateWriteObjects(bk)
+			elapsed := time.Since(start)
+			t.Logf("writable=%t truncated=%t in %s", res.Writable, res.Truncated, elapsed)
+
+			require.False(t, res.Writable)
+			require.False(t, res.Truncated)
+			require.Less(t, elapsed, 200*time.Millisecond)
 		})
 	}
 }

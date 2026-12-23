@@ -9,9 +9,10 @@ import (
 	"strings"
 )
 
-// maxSearchStates bounds the product search in keyQuery.searchOne. Policies are
-// short, so this is only a guard; when it is exceeded the query reports "a key
-// exists" (over-report) and flags the result as truncated instead of failing.
+// maxSearchStates is the number of product states one evaluation may visit,
+// shared by all its searches. Policies are short, so this is only a guard; when it
+// is used up the query reports "a key exists" (over-report) and flags the result
+// as truncated instead of failing.
 // It is a variable so tests can lower it.
 var maxSearchStates = 50000
 
@@ -452,44 +453,157 @@ func (n globNFA) step(states []bool, c rune) []bool {
 func (n globNFA) accepting(states []bool) bool { return states[len(n.toks)] }
 
 // search reports whether a non-empty key satisfies the query, and whether the
-// answer is only "found" because the state bound was hit (truncated).
+// answer is only "found" because the state budget ran out (truncated). budget is
+// the number of states left; every search of one evaluation draws from it.
 //
-// A key is in the union require[0] exactly when it is in one of its globs, so
-// each glob is searched on its own against the other constraints. That keeps
-// the product small when the first union (the Allows) holds many globs. An exact
-// hit wins over a truncated one.
-func (q keyQuery) search() (bool, bool) {
+// A key is in a union exactly when it is in one of its globs, so the query holds
+// exactly when it holds for one choice of a glob from the first require union
+// (the Allows) and, when there is something to forbid, one from each other union
+// (the boundary). Each choice is searched on its own, which keeps the products
+// small. A choice whose keys all fall in one forbidden glob is skipped without
+// searching it against all of them together. An exact hit wins over a truncated
+// one.
+func (q keyQuery) search(budget *int) (bool, bool) {
 	if len(q.require) == 0 {
-		return q.searchOne()
+		return q.searchOne(budget)
 	}
-	truncated := false
-	for _, ks := range q.require[0] {
-		// A complement or "all" set cannot be split.
-		parts := []keySet{ks}
-		if !ks.all && !ks.complement {
-			parts = parts[:0]
-			for _, g := range ks.globs {
-				parts = append(parts, keySet{globs: []string{g}})
-			}
-		}
-		for _, part := range parts {
+	var forbid []keySet
+	for _, ks := range q.forbid {
+		forbid = append(forbid, ks.parts()...)
+	}
+	// Try the forbidden sets most likely to cover a choice first.
+	sort.SliceStable(forbid, func(i, j int) bool { return forbid[i].patternLen() < forbid[j].patternLen() })
+
+	choice := make([][]keySet, len(q.require))
+	var found, truncated bool
+	// walk fills choice from union i on and reports whether to stop.
+	var walk func(i int) bool
+	walk = func(i int) bool {
+		if i == len(q.require) {
 			qq := q
-			qq.require = append([][]keySet{{part}}, q.require[1:]...)
-			found, trunc := qq.searchOne()
-			if found && !trunc {
-				return true, false
-			}
+			qq.require = choice
+			f, trunc := qq.searchChoice(forbid, budget)
+			found = f && !trunc
 			truncated = truncated || trunc
+			return found || (trunc && *budget <= 0)
 		}
+		if i > 0 && len(forbid) == 0 {
+			choice[i] = q.require[i]
+			return walk(i + 1)
+		}
+		for _, ks := range q.require[i] {
+			for _, part := range ks.parts() {
+				choice[i] = []keySet{part}
+				if walk(i + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	walk(0)
+	if found {
+		return true, false
 	}
 	return truncated, truncated
 }
 
-// searchOne is search without the split of require[0]. It explores the
+// searchChoice searches one choice of globs. forbid is q.forbid split into single
+// globs.
+func (q keyQuery) searchChoice(forbid []keySet, budget *int) (bool, bool) {
+	// Cheap checks on the literal text before the first wildcard: every key
+	// starts with known.
+	known := q.prefix
+	for _, u := range q.require {
+		if len(u) != 1 {
+			continue
+		}
+		head := u[0].literalHead()
+		switch {
+		case strings.HasPrefix(head, known):
+			known = head
+		case !strings.HasPrefix(known, head):
+			// Two required globs start differently: no key is in both.
+			return false, false
+		}
+	}
+	for _, f := range forbid {
+		if f.coversPrefix(known) {
+			return false, false
+		}
+	}
+	// With one forbidden set the full search below is already this check.
+	if len(forbid) > 1 {
+		for i := range forbid {
+			qq := q
+			qq.forbid = forbid[i : i+1]
+			found, trunc := qq.searchOne(budget)
+			if trunc {
+				break
+			}
+			// Only a complete search that finds nothing proves coverage.
+			if !found {
+				return false, false
+			}
+		}
+	}
+	return q.searchOne(budget)
+}
+
+// parts splits a union of globs into one set per glob. A complement or "all" set
+// cannot be split.
+func (ks keySet) parts() []keySet {
+	if ks.all || ks.complement {
+		return []keySet{ks}
+	}
+	parts := make([]keySet, 0, len(ks.globs))
+	for _, g := range ks.globs {
+		parts = append(parts, keySet{globs: []string{g}})
+	}
+	return parts
+}
+
+// patternLen is the length of a single-glob set's pattern, 0 for other sets.
+func (ks keySet) patternLen() int {
+	if ks.all || ks.complement || len(ks.globs) != 1 {
+		return 0
+	}
+	return len(ks.globs[0])
+}
+
+// literalHead is the text every ARN of a single-glob set starts with, "" for
+// other sets.
+func (ks keySet) literalHead() string {
+	if ks.all || ks.complement || len(ks.globs) != 1 {
+		return ""
+	}
+	g := ks.globs[0]
+	if i := strings.IndexAny(g, "*?"); i >= 0 {
+		return g[:i]
+	}
+	return g
+}
+
+// coversPrefix reports, from the text alone, that every ARN starting with prefix
+// is in the set: the set is "all", or one glob of the form literal+"*" whose
+// literal starts prefix. false means unknown.
+func (ks keySet) coversPrefix(prefix string) bool {
+	if ks.all {
+		return true
+	}
+	if ks.complement || len(ks.globs) != 1 {
+		return false
+	}
+	g := ks.globs[0]
+	head := ks.literalHead()
+	return len(head) < len(g) && strings.Trim(g[len(head):], "*") == "" && strings.HasPrefix(prefix, head)
+}
+
+// searchOne is search without the split into choices. It explores the
 // product of all the globs' NFAs breadth first over an alphabet made of every
 // literal in the patterns plus one character no pattern mentions, with a visited
 // set, so the answer is exact set algebra and does not depend on pattern text.
-func (q keyQuery) searchOne() (bool, bool) {
+func (q keyQuery) searchOne(budget *int) (bool, bool) {
 	for _, u := range q.require {
 		if len(u) == 0 {
 			return false, false
@@ -619,9 +733,10 @@ func (q keyQuery) searchOne() (bool, bool) {
 			if _, seen := visited[k]; seen {
 				continue
 			}
-			if len(visited) >= maxSearchStates {
+			if *budget <= 0 {
 				return true, true
 			}
+			*budget--
 			visited[k] = struct{}{}
 			queue = append(queue, next)
 		}
@@ -724,8 +839,9 @@ func (i Identity) EvaluateWriteObjects(b Bucket) WriteResult {
 		return WriteResult{}
 	}
 	var res WriteResult
+	budget := maxSearchStates
 	for _, action := range writeActions {
-		w, trunc := i.canDo(b, action)
+		w, trunc := i.canDo(b, action, &budget)
 		if w {
 			if !trunc {
 				return WriteResult{Writable: true}
@@ -783,7 +899,7 @@ func (i Identity) MayWriteByBucketPolicy(b Bucket) bool {
 	return false
 }
 
-func (i Identity) canDo(b Bucket, action string) (bool, bool) {
+func (i Identity) canDo(b Bucket, action string, budget *int) (bool, bool) {
 	var identityAllow, boundaryAllow, bucketAllow, deny []keySet
 	prefix := b.objectPrefix()
 
@@ -836,7 +952,7 @@ func (i Identity) canDo(b Bucket, action string) (bool, bool) {
 	}
 
 	if len(identityAllow) > 0 {
-		found, trunc := withBoundary(identityAllow).search()
+		found, trunc := withBoundary(identityAllow).search(budget)
 		if found {
 			return true, trunc
 		}
@@ -847,9 +963,9 @@ func (i Identity) canDo(b Bucket, action string) (bool, bool) {
 			// user's permissions boundary.
 			qq := q
 			qq.require = [][]keySet{bucketAllow}
-			return qq.search()
+			return qq.search(budget)
 		}
-		return withBoundary(bucketAllow).search()
+		return withBoundary(bucketAllow).search(budget)
 	}
 	return false, false
 }
@@ -870,6 +986,7 @@ func AnyPrincipalCanWrite(doc *Document, partition, bucket string) (bool, error)
 	}
 	b := Bucket{Partition: partition, Name: bucket}
 	prefix := b.objectPrefix()
+	budget := maxSearchStates
 	for _, action := range writeActions {
 		var allow, deny []keySet
 		for _, st := range doc.Statements {
@@ -896,7 +1013,7 @@ func AnyPrincipalCanWrite(doc *Document, partition, bucket string) (bool, error)
 			continue
 		}
 		q := keyQuery{prefix: prefix, forbid: deny, require: [][]keySet{allow}}
-		if found, _ := q.search(); found {
+		if found, _ := q.search(&budget); found {
 			return true, nil
 		}
 	}
