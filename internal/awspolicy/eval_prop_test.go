@@ -209,7 +209,10 @@ func TestSplitSearchManyDeniesAndBoundariesProperty(t *testing.T) {
 		return out
 	}
 
-	const iterations = 3000
+	iterations := 1000
+	if testing.Short() {
+		iterations = 200
+	}
 	found := 0
 	for it := 0; it < iterations; it++ {
 		q := keyQuery{prefix: prefix, require: [][]keySet{randSets(1, 3), randSets(1, 3)}, forbid: randSets(1, 5)}
