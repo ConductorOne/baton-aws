@@ -110,14 +110,13 @@ type AWS struct {
 	// See accountResourceType.List.
 	willSyncOrganization       bool
 	willSyncOrganizationalUnit bool
-
-	syncSecrets              bool
-	syncSSOUserLastLogin     bool
-	syncIAMUserConsoleAccess bool
-	syncOnlyAttachedPolicies bool
-	syncIAMPolicyGrants      bool
-	syncResourceTags         bool
-	partition                string
+	syncSecrets                bool
+	syncSSOUserLastLogin       bool
+	syncIAMUserConsoleAccess   bool
+	syncOnlyAttachedPolicies   bool
+	syncIAMPolicyGrants        bool
+	syncResourceTags           bool
+	partition                  string
 
 	// trustGrantScope says which opt-in trust principal types this sync emits.
 	trustGrantScope trustGrantScope
@@ -669,7 +668,8 @@ func (c *AWS) ResourceSyncers(ctx context.Context) []connectorbuilder.ResourceSy
 	}
 
 	l.Debug("creating s3BucketBuilder")
-	rs = append(rs, s3BucketBuilder(newAWSS3ClientProvider(c, c.awsClientFactory), c.s3Region()))
+	s3Clients := newAWSS3ClientProvider(c, c.awsClientFactory)
+	rs = append(rs, s3BucketBuilder(s3Clients, c.s3Region(), newS3GrantsLoader(c.iamClient, c.awsClientFactory, s3Clients)))
 
 	// Registered always; trustGrantScope skips grants to an unselected type.
 	scan := newTrustScanSource(c)
@@ -714,7 +714,8 @@ func (d *defaultCapabilitiesBuilder) ResourceSyncers(_ context.Context) []connec
 		organizationalUnitBuilder(nil),
 		accountIAMBuilder(nil, nil, nil, true),
 		secretBuilder(nil, nil),
-		s3BucketBuilder(nil, ""),
+		// The loader is never called here, only the declarations are read.
+		s3BucketBuilder(nil, "", &s3GrantsLoader{}),
 		servicePrincipalBuilder(nil),
 		identityProviderBuilder(nil),
 		accountPrincipalBuilder(nil),

@@ -361,18 +361,22 @@ var (
 	}
 
 	// resourceTypeS3Bucket is an S3 general purpose bucket. It is OptInRequired, so C1
-	// syncs it only when the admin opts in. Its id is the bucket ARN. It carries no
-	// entitlements or grants; the bucket policy document is on the profile.
+	// syncs it only when the admin opts in. Its id is the bucket ARN. The bucket policy
+	// document is on the profile.
 	resourceTypeS3Bucket = &v2.ResourceType{
 		Id:          "s3_bucket",
 		DisplayName: "S3 Bucket",
-		// Buckets have no entitlements or grants, so skip the per-bucket calls.
+		// The write entitlement comes from StaticEntitlements, so only the
+		// per-bucket Entitlements call is skipped.
 		Annotations: annotations.New(
-			&v2.SkipEntitlementsAndGrants{},
+			&v2.SkipEntitlements{},
 			&v2.OptInRequired{},
 			capabilityPermissions(
 				"s3:ListAllMyBuckets",
 				"s3:GetBucketPolicy",
+				"iam:GetAccountAuthorizationDetails",
+				"iam:GetPolicy",
+				"iam:GetPolicyVersion",
 			),
 		),
 	}

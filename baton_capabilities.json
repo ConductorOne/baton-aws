@@ -1066,7 +1066,7 @@
         "displayName": "S3 Bucket",
         "annotations": [
           {
-            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlements"
           },
           {
             "@type": "type.googleapis.com/c1.connector.v2.OptInRequired"
@@ -1079,6 +1079,15 @@
               },
               {
                 "permission": "s3:GetBucketPolicy"
+              },
+              {
+                "permission": "iam:GetAccountAuthorizationDetails"
+              },
+              {
+                "permission": "iam:GetPolicy"
+              },
+              {
+                "permission": "iam:GetPolicyVersion"
               }
             ]
           }
@@ -1094,6 +1103,15 @@
           },
           {
             "permission": "s3:GetBucketPolicy"
+          },
+          {
+            "permission": "iam:GetAccountAuthorizationDetails"
+          },
+          {
+            "permission": "iam:GetPolicy"
+          },
+          {
+            "permission": "iam:GetPolicyVersion"
           }
         ]
       },
