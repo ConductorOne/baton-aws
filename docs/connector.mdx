@@ -552,7 +552,7 @@ Next, you will create an inline policy to define the specific data this role can
     * iam:ListUserTags and iam:ListRoleTags: Allow C1 to read the tags on each IAM user and role. The `ListUsers` and `ListRoles` responses do not include tags, so these per-resource calls are the only source.
     * organizations:ListTagsForResource: Allows C1 to read the tags on each AWS account. The `ListAccounts` response has no tags field at all.
 
-    **Optional: S3 Buckets** The JSON above includes these permissions. They are used only when the **S3 Bucket** resource type is synced, in every account the connector syncs. See [S3 buckets](#s3-buckets).
+    **Optional: S3 Buckets** The JSON above includes these permissions. They are used only when the **S3 Bucket** resource type is synced, in every account the connector syncs. If you created a custom role in each sub-account, add both `s3:` actions to that role too. See [S3 buckets](#s3-buckets).
 
     * s3:ListAllMyBuckets: Allows C1 to list the general purpose buckets in each account.
     * s3:GetBucketPolicy: Allows C1 to read each bucket's policy document.
